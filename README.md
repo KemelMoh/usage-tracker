@@ -104,6 +104,7 @@ Para tenerla siempre a mano, arrastra `Usage Tracker.app` a `/Applications`. El 
 | **Valor de uso** | Coste estimado. En Anthropic (Claude Code) y OpenCode, los tokens de los últimos 30 días por las tarifas públicas. En Copilot, los AI credits del ciclo de cuota actual. |
 | **Catálogo de modelos** | Modelos de proveedores con suscripción activa, contexto, precio cobrado y precio de lista de entrada/salida y caché. En LiteLLM muestra descuentos/campañas y marca como **Gratis** las rutas casi a coste cero. |
 | **Recomendaciones (beta)** | Hasta 3 modelos por proveedor para Ultra, Medium y Light work, con topes de precio por 1M. En LiteLLM combina precio real del deployment con fecha, estado y capacidades de `models.dev`; incluye rutas gratis. Solo se excluyen los modelos gratuitos de OpenCode Go por su política de uso de datos. |
+| **Historial local Copilot (beta)** | Opción opt-in, desactivada por defecto, en **Ajustes → General**. Añade uso por modelo de Copilot app/CLI y de OpenCode cuando usa GitHub Copilot, sin conservar ni enviar contenido de conversaciones. |
 | **Plan y precio automáticos** | Anthropic (sesión de Claude Code) y Copilot (cuenta de GitHub) detectan su plan. Lo detectado no sobrescribe lo que el usuario ajusta a mano. |
 | **Cuenta LiteLLM** | Inicio de sesión SSO, tier Iron/Bronze/Silver/Gold, gasto real, presupuesto, renovación e historial diario y por modelo. |
 | **Historial** | Tokens y coste diario, con gráficas de 7, 30 o 90 días y desglose por modelo. |
@@ -119,16 +120,18 @@ Para tenerla siempre a mano, arrastra `Usage Tracker.app` a `/Applications`. El 
 |---|---|---|---|
 | OpenCode Go | `GET https://opencode.ai/zen/go/v1/usage` | `opencode-go.key` de `~/.local/share/opencode/auth.json`, o una API key manual | Devuelve las ventanas de 5 h, semanal y mensual. |
 | OpenCode Go · modelos | `GET https://opencode.ai/zen/go/v1/models` | — | Listado en vivo de modelos disponibles. |
-| GitHub Copilot | `GET https://api.github.com/copilot_internal/user` | `gh auth token`, o un token manual | Plan y AI credits. Business/Enterprise no exponen historial por usuario. |
+| GitHub Copilot | `GET https://api.github.com/copilot_internal/user` | `gh auth token`, o un token manual | Plan y AI credits del ciclo actual. No devuelve historial por modelo. |
 | Anthropic | `GET https://api.anthropic.com/api/oauth/usage` | Keychain `Claude Code-credentials`, o un token manual | Si el token de Claude Code caducó, la app lo indica y sigue usando el historial local. |
 | LiteLLM · portal de cuenta | `GET {accountBaseURL}/api/v1/{me, me/month-glance, spend/daily, spend/by-model}` | Sesión SSO de Google Cloud IAP en una ventana WebKit | Tier, presupuesto, fecha de renovación, gasto diario y por modelo. Datos personales de solo lectura. |
 | LiteLLM · alternativa | `GET {proxyBaseURL}/{key/info,user/info}` | Clave del proxy: Keychain de Claude Usage Tracker, `ANTHROPIC_AUTH_TOKEN` de Claude Code o del perfil del shell, o clave manual | Solo consumo y límite del presupuesto. Se usa si no hay sesión SSO disponible. |
 | LiteLLM · modelos | `GET {proxyBaseURL}/public/litellm_model_cost_map` | — | Deployments configurados en el proxy y sus precios actuales; endpoint público, también disponible si el presupuesto está agotado. |
 | Modelos y precios | `GET https://models.dev/api.json?type=all` | — | Precios públicos de Anthropic, GitHub Copilot y OpenCode Go. Se cachea 24 h. |
 | Historial de Claude Code | `~/.claude/stats-cache.json` + transcripciones `~/.claude/projects/**/*.jsonl` | — | Solo se leen los campos de uso (`usage`, `model`, `timestamp`), no el contenido de los mensajes. |
-| Historial OpenCode | `~/.local/share/opencode/opencode.db` (SQLite, solo lectura) | — | Consulta la tabla `session` filtrando `opencode-go`. |
+| Historial Copilot app/CLI | `~/.copilot/session-state/**/events.jsonl` | — | Solo con **Historial local de modelos Copilot (beta)** activado. Extrae modelo, tokens y nano-AIU de eventos de cierre; no guarda mensajes. |
+| Copilot usado desde OpenCode | `~/.local/share/opencode/opencode.db` (SQLite, solo lectura) | — | Solo con la opción anterior activada; sesiones con `providerID=github-copilot`, coste local estimado por OpenCode. |
+| Historial OpenCode Go | `~/.local/share/opencode/opencode.db` (SQLite, solo lectura) | — | Consulta la tabla `session` filtrando `opencode-go`. |
 
-El **valor de uso** suma el coste estimado de los proveedores activos. En Anthropic (Claude Code) y OpenCode cubre los **últimos 30 días** y se calcula multiplicando los tokens de entrada, salida, caché de lectura y caché de escritura por las tarifas públicas de `models.dev` (o la tabla de respaldo) y dividiendo por un millón. En Copilot cubre el **ciclo de cuota actual** y se calcula multiplicando los AI credits consumidos por 0,01 USD, que es lo que vale cada credit desde que GitHub sustituyó los premium requests el 1 de junio de 2026. En LiteLLM muestra el gasto real en USD que reporta el portal de cuenta. **Las estimaciones no son facturas.**
+El **valor de uso** suma el coste estimado de los proveedores activos. En Claude Code se estima el último mes multiplicando tokens por las tarifas públicas de `models.dev` (o la tabla de respaldo); en OpenCode se usa el `cost` que el cliente guarda en su base SQLite. En Copilot, el total del ciclo usa los AI credits del snapshot de GitHub; el desglose por modelo se reconstruye de las sesiones locales de Copilot app/CLI y de OpenCode cuando usa `github-copilot`. El coste de esas filas es un valor equivalente/estimado, no el importe facturado por modelo ni el sobrecoste real del Enterprise. En LiteLLM se muestra el gasto real en USD reportado por el portal. **Las estimaciones no son facturas.**
 
 El catálogo de modelos se guarda en el estado local y se actualiza al arrancar si tiene más de 24 horas, al pulsar refrescar en la pestaña **Modelos** o al abrir el dashboard. Si `models.dev` no responde, se conserva el último catálogo válido.
 
@@ -156,7 +159,8 @@ La app se refresca al abrir el panel si los datos tienen más de `refreshMinutes
 
 - Anthropic: se combinan `stats-cache.json` y las transcripciones de Claude Code; las transcripciones mandan cuando hay datos del mismo día.
 - OpenCode: agregado diario por modelo desde su base SQLite.
-- Copilot: como la API no ofrece histórico por usuario, la app guarda un punto por día. La API solo expone el acumulado de AI credits del ciclo, así que el consumo de cada día se obtiene restando el acumulado del día anterior. Los días en los que el acumulado no cambia no se registran, igual que OpenCode con un día sin sesiones.
+- Copilot: el total diario de AI credits se estima por diferencias entre snapshots del acumulado del ciclo. Con **Historial local de modelos Copilot (beta)** activado (desactivado por defecto), el desglose se obtiene de eventos de cierre de Copilot app/CLI y de sesiones OpenCode con `github-copilot`; no es un informe de facturación por modelo ni incluye sesiones que no estén guardadas localmente.
+- OpenCode Go: agregado diario por modelo desde la base SQLite local; las sesiones con otros proveedores se muestran en el historial de Copilot o en su proveedor correspondiente.
 - LiteLLM: el portal de cuenta informa del uso diario real de los últimos 120 días y del agregado por modelo para ese mismo rango. Los datos se incorporan al historial local y se conservan hasta 180 días.
 - Se conservan 180 días. La previsión usa el porcentaje consumido, el tiempo transcurrido y la duración de la ventana; la confianza es baja al principio de la ventana y sube con el tiempo.
 
@@ -172,6 +176,7 @@ La app se refresca al abrir el panel si los datos tienen más de `refreshMinutes
 ### Privacidad
 
 - Los endpoints privados de LiteLLM se leen de la configuración local de build y no se guardan en este repositorio. El cookie IAP se envía únicamente al portal configurado y sus redirecciones de autenticación no se siguen en el cliente API. La clave LiteLLM no puede redirigirse fuera del proxy configurado. Los demás hosts se limitan a `opencode.ai`, `api.github.com`, `api.anthropic.com`, `models.dev`, `github.com`, `objects.githubusercontent.com` y `release-assets.githubusercontent.com`.
+- Con **Historial local de modelos Copilot (beta)** activado, Usage Tracker extrae solo `session.shutdown.modelMetrics` de `~/.copilot/session-state`; no conserva ni transmite prompts, respuestas ni argumentos de herramientas. El formato de esos eventos lo controla Copilot y puede cambiar.
 - No se leen credenciales, cuotas ni historial de proveedores desactivados. En particular, desactivar Anthropic evita el aviso del llavero de macOS en los refrescos.
 - No hay analytics, crash reporting ni servidores propios. El historial de Claude Code se procesa en local y no sale del Mac.
 - El estado se guarda en disco en texto plano (sin secretos). Si te preocupa, protege tu carpeta de usuario con FileVault.
@@ -181,7 +186,7 @@ Para desarrollo local, copia `Resources/Endpoints.example.plist` a `Resources/En
 ### Limitaciones conocidas
 
 - **Anthropic**: la API de uso de Claude Code es interna y puede cambiar. Si el token OAuth caduca, no se refresca solo.
-- **Copilot Business/Enterprise**: no hay desglose diario por usuario ni por modelo en la API. El precio es por asiento y puede estar pagado por la organización.
+- **Copilot Business/Enterprise**: la API de cuota no desglosa créditos por modelo. El histórico local de modelos solo cubre sesiones de Copilot app/CLI guardadas en este Mac y llamadas desde OpenCode con `github-copilot`; el importe real de créditos incluidos/adicionales por modelo requiere acceso a la API de facturación de Enterprise.
 - **OpenCode Go**: el plan (Go / Go Plus) se elige manualmente; la API de uso no lo devuelve.
 - **LiteLLM**: el portal de cuenta suele retrasar los datos alrededor de una hora. El inicio de sesión se realiza en WebKit; si la sesión requiere interacción, hay que volver a iniciar sesión desde el aviso de Resumen o desde Suscripciones. Sin sesión SSO, la clave LiteLLM solo permite mostrar el consumo y el límite del presupuesto (incluido cuando el proxy responde 422 por exceso); no ofrece tier, reinicio, uso diario ni desglose por modelo.
 - **Catálogo de modelos**: se actualiza como máximo una vez al día. Un modelo muy reciente puede aparecer en vivo sin precio publicado hasta que `models.dev` lo indexe. Los modelos gratuitos publicados en `models.dev` se muestran aunque el listado en vivo de OpenCode todavía no los incluya. `models.dev` tampoco publica políticas de datos, así que la app no puede indicar si un modelo entrena con tus datos; consulta la política del proveedor.

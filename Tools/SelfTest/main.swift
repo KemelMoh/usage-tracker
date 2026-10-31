@@ -1313,6 +1313,45 @@ checkClose(
     "un snapshot sin credits consumidos vale cero"
 )
 
+section("Historial local de modelos Copilot")
+let localCopilotSessionStart = DateUtils.parseISO("2026-10-30T10:00:00Z")!
+let localCopilotSessionStartMS = Int64(localCopilotSessionStart.timeIntervalSince1970 * 1_000)
+let localCopilotEvents = """
+{"type":"user.message","timestamp":"2026-10-30T10:00:01Z","data":{"content":"no debe leerse"}}
+{"type":"session.shutdown","timestamp":"2026-10-30T10:45:00Z","data":{"sessionStartTime":\(localCopilotSessionStartMS),"modelMetrics":{"gpt-6-luna":{"requests":4,"totalNanoAiu":5000000000,"usage":{"inputTokens":100,"outputTokens":50,"reasoningTokens":10,"cacheReadTokens":20,"cacheWriteTokens":5}}}}}
+"""
+let parsedCopilotSession = CopilotSessionHistoryLoader.parse(
+    eventsData: Data(localCopilotEvents.utf8),
+    cutoff: DateUtils.parseDay("2026-10-01")!
+)
+checkEqual(parsedCopilotSession?.provider, .copilot, "las sesiones Copilot locales se asignan al proveedor Copilot")
+checkEqual(parsedCopilotSession?.models.first?.model, "Copilot app/CLI · gpt-6-luna", "se conserva el modelo de la sesión local")
+checkEqual(parsedCopilotSession?.models.first?.tokens.total, 185, "se suman input, output, caché y reasoning")
+checkClose(parsedCopilotSession?.models.first?.costUSD ?? 0, 0.05, "nano-AIU se convierte al valor equivalente en AI credits")
+check(
+    CopilotSessionHistoryLoader.parse(
+        eventsData: Data("{\"type\":\"user.message\"}".utf8),
+        cutoff: DateUtils.parseDay("2026-10-01")!
+    ) == nil,
+    "los eventos de conversación sin métricas no se guardan"
+)
+
+let localCopilotCredits = DailyUsage(
+    date: DateUtils.parseDay("2026-10-30")!,
+    provider: .copilot,
+    costUSD: 2,
+    creditsUsed: 200,
+    creditsCumulative: 400
+)
+let copilotWithLocalModels = CopilotHistoryMerger.mergeModelHistory(
+    existing: [localCopilotCredits],
+    incoming: [parsedCopilotSession!]
+)
+checkEqual(copilotWithLocalModels.first?.creditsUsed, 200, "el desglose local conserva los AI credits oficiales del día")
+checkEqual(copilotWithLocalModels.first?.creditsCumulative, 400, "el desglose local conserva el acumulado oficial")
+checkEqual(copilotWithLocalModels.first?.models.count, 1, "el historial Copilot incorpora modelos locales")
+checkClose(copilotWithLocalModels.first?.costUSD ?? 0, 2, "el coste diario oficial no se sustituye por el coste local por modelo")
+
 // MARK: - Actualizaciones
 
 section("Actualizaciones")

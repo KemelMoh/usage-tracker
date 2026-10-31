@@ -468,7 +468,9 @@ struct HistoryView: View {
                         message: model.activeProviders.isEmpty
                             ? "No hay proveedores activos. Actívalos desde Suscripciones o desde los ajustes completos."
                             : (provider == .copilot
-                                ? "Copilot no expone historial por usuario. Usage Tracker irá construyendo el de AI credits en cada actualización."
+                                ? (model.copilotModelHistoryEnabled
+                                    ? "El historial de AI credits viene de la cuenta; los modelos se leen de las sesiones locales de Copilot app/CLI y OpenCode."
+                                    : "Activa el historial local de modelos Copilot en Ajustes → General para ver sesiones de Copilot app/CLI y OpenCode.")
                                 : "No hay datos en el rango seleccionado.")
                     )
                     .card()
@@ -483,6 +485,9 @@ struct HistoryView: View {
 
     private func chartCard(_ summary: HistorySummary) -> some View {
         let filtered = summary.entries
+        let chartEntries = provider == .copilot
+            ? filtered.filter { $0.creditsUsed != nil }
+            : filtered
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -490,7 +495,7 @@ struct HistoryView: View {
                          ? "AI credits por día"
                          : (provider == .liteLLM ? "Tokens por día · LiteLLM" : "Tokens por día"))
                         .font(.headline)
-                    Text("\(filtered.count) días con datos")
+                    Text("\(chartEntries.count) días con datos")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -504,23 +509,30 @@ struct HistoryView: View {
             }
 
             if provider == .copilot {
-                Chart(filtered) { item in
-                    BarMark(
-                        x: .value("Día", item.date, unit: .day),
-                        y: .value("AI credits", item.creditsUsed ?? 0)
-                    )
-                    .foregroundStyle(provider.color.gradient)
-                }
-                .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: 6)) {
-                        AxisGridLine()
-                        AxisValueLabel(format: .dateTime.day().month(.abbreviated))
+                if chartEntries.isEmpty {
+                    Text("No hay snapshots de AI credits para este rango; el desglose de modelos puede venir de sesiones locales.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 120, alignment: .center)
+                } else {
+                    Chart(chartEntries) { item in
+                        BarMark(
+                            x: .value("Día", item.date, unit: .day),
+                            y: .value("AI credits", item.creditsUsed ?? 0)
+                        )
+                        .foregroundStyle(provider.color.gradient)
                     }
+                    .chartXAxis {
+                        AxisMarks(values: .automatic(desiredCount: 6)) {
+                            AxisGridLine()
+                            AxisValueLabel(format: .dateTime.day().month(.abbreviated))
+                        }
+                    }
+                    .chartYAxis {
+                        AxisMarks(position: .leading)
+                    }
+                    .frame(height: 230)
                 }
-                .chartYAxis {
-                    AxisMarks(position: .leading)
-                }
-                .frame(height: 230)
             } else {
                 Chart(filtered) { item in
                     BarMark(
@@ -588,9 +600,7 @@ struct HistoryView: View {
         return VStack(alignment: .leading, spacing: 12) {
             Text("Modelos")
                 .font(.headline)
-            Text(provider == .liteLLM
-                 ? "Gasto y tokens reales según LiteLLM (últimos 120 días)"
-                 : "Tokens y coste estimado en el rango seleccionado")
+            Text(modelBreakdownDescription)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
@@ -627,7 +637,9 @@ struct HistoryView: View {
 
             if aggregates.isEmpty {
                 Text(provider == .copilot
-                     ? "Copilot no expone desglose por modelo en la API de cuota."
+                     ? (model.copilotModelHistoryEnabled
+                        ? "Sin modelos locales registrados en este rango."
+                        : "Activa el historial local de modelos Copilot en Ajustes → General.")
                      : "Sin desglose por modelo.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -663,6 +675,19 @@ struct HistoryView: View {
             }
         }
         .card(padding: 18)
+    }
+
+    private var modelBreakdownDescription: String {
+        switch provider {
+        case .liteLLM:
+            return "Gasto y tokens reales según LiteLLM (últimos 120 días)"
+        case .copilot:
+            return model.copilotModelHistoryEnabled
+                ? "Copilot app/CLI y OpenCode; valores locales orientativos, no importe facturado"
+                : "Historial local desactivado; el total del ciclo sigue disponible en Uso"
+        default:
+            return "Tokens y coste estimado en el rango seleccionado"
+        }
     }
 }
 

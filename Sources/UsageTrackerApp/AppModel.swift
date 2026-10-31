@@ -58,6 +58,20 @@ final class AppModel: ObservableObject {
             rebuildRecommendationIndex()
         }
     }
+    @Published var copilotModelHistoryEnabled: Bool = false {
+        didSet {
+            guard copilotModelHistoryEnabled != oldValue else { return }
+            UserDefaults.standard.set(
+                copilotModelHistoryEnabled,
+                forKey: Self.copilotModelHistoryKey
+            )
+            if copilotModelHistoryEnabled {
+                Task { await refreshAfterActivation() }
+            } else {
+                clearCopilotModelHistory()
+            }
+        }
+    }
     @Published private(set) var availableUpdate: AppUpdate?
     @Published private(set) var isCheckingForUpdates = false
     @Published private(set) var isDownloadingUpdate = false
@@ -65,6 +79,7 @@ final class AppModel: ObservableObject {
     @Published var updateError: String?
 
     private static let modelRecommendationsKey = "modelRecommendationsEnabled"
+    private static let copilotModelHistoryKey = "copilotModelHistoryEnabled"
     private static let lastUpdateCheckKey = "lastUpdateCheck"
 
     /// Reloj de la interfaz. Vive fuera de `AppModel` para que sus tics no
@@ -82,10 +97,27 @@ final class AppModel: ObservableObject {
         self.settings = state.settings
         self.modelRecommendationsEnabled = UserDefaults.standard
             .object(forKey: Self.modelRecommendationsKey) as? Bool ?? true
+        self.copilotModelHistoryEnabled = UserDefaults.standard
+            .object(forKey: Self.copilotModelHistoryKey) as? Bool ?? false
         self.lastUpdateCheck = UserDefaults.standard
             .object(forKey: Self.lastUpdateCheckKey) as? Date
-        self.snapshots = Self.decodeSnapshots(state.snapshots)
-        self.history = Self.decodeHistory(state.history)
+        var loadedSnapshots = Self.decodeSnapshots(state.snapshots)
+        var loadedHistory = Self.decodeHistory(state.history)
+        if !copilotModelHistoryEnabled {
+            if var copilotSnapshot = loadedSnapshots[.copilot] {
+                copilotSnapshot.models = []
+                loadedSnapshots[.copilot] = copilotSnapshot
+            }
+            if var copilotHistory = loadedHistory[.copilot] {
+                for index in copilotHistory.indices {
+                    copilotHistory[index].tokens = .zero
+                    copilotHistory[index].models = []
+                }
+                loadedHistory[.copilot] = copilotHistory
+            }
+        }
+        self.snapshots = loadedSnapshots
+        self.history = loadedHistory
         self.alerts = state.alerts
         self.alertKeys = state.alertKeys
         self.lastRefresh = state.lastRefresh
@@ -636,6 +668,11 @@ final class AppModel: ObservableObject {
                     (.opencodeGo, OpenCodeHistoryLoader.load(days: 120))
                 }
             }
+            if activeSet.contains(.copilot), copilotModelHistoryEnabled {
+                group.addTask {
+                    (.copilot, CopilotModelHistoryLoader.load(days: 180))
+                }
+            }
 
             var results: [(ProviderID, [DailyUsage])] = []
             for await result in group {
@@ -644,7 +681,12 @@ final class AppModel: ObservableObject {
             return results
         }
 
+        var copilotModelHistory: [DailyUsage] = []
         for (provider, incoming) in histories {
+            if provider == .copilot {
+                copilotModelHistory = incoming
+                continue
+            }
             history[provider] = HistoryMerger.merge(
                 existing: history[provider] ?? [],
                 incoming: incoming
@@ -663,6 +705,13 @@ final class AppModel: ObservableObject {
            copilot.status == .ok,
            let used = copilot.creditsUsed {
             appendCopilotSnapshot(used)
+        }
+
+        if activeSet.contains(.copilot), copilotModelHistoryEnabled {
+            history[.copilot] = CopilotHistoryMerger.mergeModelHistory(
+                existing: history[.copilot] ?? [],
+                incoming: copilotModelHistory
+            )
         }
 
         for provider in activeProviders {
@@ -731,6 +780,21 @@ final class AppModel: ObservableObject {
             existing: history[.copilot] ?? [],
             cumulative: cumulative
         )
+    }
+
+    private func clearCopilotModelHistory() {
+        if var copilotHistory = history[.copilot] {
+            for index in copilotHistory.indices {
+                copilotHistory[index].tokens = .zero
+                copilotHistory[index].models = []
+            }
+            history[.copilot] = copilotHistory
+        }
+        if var copilotSnapshot = snapshots[.copilot] {
+            copilotSnapshot.models = []
+            snapshots[.copilot] = copilotSnapshot
+        }
+        persist()
     }
 
     private func topModels(for provider: ProviderID) -> [ModelUsage] {

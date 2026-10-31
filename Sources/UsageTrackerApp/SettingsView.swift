@@ -80,6 +80,12 @@ struct SettingsView: View {
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("Historial local de modelos Copilot (beta)", isOn: $model.copilotModelHistoryEnabled)
+            Text("Lee métricas locales de Copilot app/CLI y sesiones OpenCode con GitHub Copilot. No lee ni envía conversaciones; el coste por modelo es orientativo, no una factura.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

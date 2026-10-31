@@ -30,6 +30,23 @@ public enum OpenCodePaths {
     }
 }
 
+public enum CopilotPaths {
+    public static var dataDirectory: URL {
+        if let configured = ProcessInfo.processInfo.environment["COPILOT_HOME"],
+           !configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = (configured as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".copilot", isDirectory: true)
+    }
+
+    public static var sessionStateDirectory: URL {
+        dataDirectory.appendingPathComponent("session-state", isDirectory: true)
+    }
+}
+
 public enum ClaudePaths {
     public static var directory: URL {
         FileManager.default.homeDirectoryForCurrentUser

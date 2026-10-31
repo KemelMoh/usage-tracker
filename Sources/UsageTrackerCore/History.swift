@@ -46,7 +46,13 @@ public enum CopilotHistoryMerger {
                 return HistoryMerger.merge(existing: points, incoming: [])
             }
             let daily = dailyConsumed(cumulative: cumulative, previous: previous)
-            points[index] = point(day: today, daily: daily, cumulative: cumulative)
+            points[index] = point(
+                day: today,
+                daily: daily,
+                cumulative: cumulative,
+                tokens: points[index].tokens,
+                models: points[index].models
+            )
             return HistoryMerger.merge(existing: points, incoming: [])
         }
 
@@ -74,13 +80,21 @@ public enum CopilotHistoryMerger {
         return cumulative >= previous ? cumulative - previous : cumulative
     }
 
-    private static func point(day: Date, daily: Double, cumulative: Double) -> DailyUsage {
+    private static func point(
+        day: Date,
+        daily: Double,
+        cumulative: Double,
+        tokens: TokenBreakdown = .zero,
+        models: [ModelUsage] = []
+    ) -> DailyUsage {
         DailyUsage(
             date: day,
             provider: .copilot,
+            tokens: tokens,
             costUSD: daily * PricingCatalog.copilotCreditUSD,
             creditsUsed: daily,
-            creditsCumulative: cumulative
+            creditsCumulative: cumulative,
+            models: models
         )
     }
 
@@ -93,6 +107,176 @@ public enum CopilotHistoryMerger {
     public static func usageValue(snapshot: ProviderSnapshot?) -> Double {
         guard let credits = snapshot?.creditsUsed else { return 0 }
         return credits * PricingCatalog.copilotCreditUSD
+    }
+
+    /// Incorpora el desglose de modelos de fuentes locales sin tocar los
+    /// acumulados oficiales de AI credits guardados en el mismo historial.
+    public static func mergeModelHistory(
+        existing: [DailyUsage],
+        incoming: [DailyUsage],
+        keepDays: Int = 180
+    ) -> [DailyUsage] {
+        var byDay: [String: DailyUsage] = [:]
+        for item in existing {
+            byDay[DateUtils.dayKey(item.date)] = item
+        }
+
+        for item in incoming where item.provider == .copilot {
+            let key = DateUtils.dayKey(item.date)
+            var current = byDay[key] ?? DailyUsage(date: item.date, provider: .copilot)
+            current.tokens = item.tokens
+            current.models = item.models
+            byDay[key] = current
+        }
+
+        return HistoryMerger.merge(
+            existing: Array(byDay.values),
+            incoming: [],
+            keepDays: keepDays
+        )
+    }
+}
+
+/// Lee solo los eventos de cierre de las sesiones locales de Copilot. Los
+/// ficheros de eventos también contienen conversaciones, pero estas no se
+/// conservan, exportan ni envían: únicamente se extraen modelMetrics.
+public enum CopilotSessionHistoryLoader {
+    public static func load(
+        days: Int = 180,
+        now: Date = Date(),
+        sessionStateDirectory: URL = CopilotPaths.sessionStateDirectory
+    ) -> [DailyUsage] {
+        let cutoff = DateUtils.daysAgo(days, from: now)
+        guard let enumerator = FileManager.default.enumerator(
+            at: sessionStateDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var byDay: [String: DailyUsage] = [:]
+        for case let url as URL in enumerator where url.lastPathComponent == "events.jsonl" {
+            guard let data = try? Data(contentsOf: url),
+                  let incoming = parse(eventsData: data, cutoff: cutoff) else {
+                continue
+            }
+
+            let key = DateUtils.dayKey(incoming.date)
+            var daily = byDay[key] ?? DailyUsage(
+                date: incoming.date,
+                provider: .copilot
+            )
+            daily.tokens += incoming.tokens
+            daily.models = Self.mergeModels(daily.models, incoming.models)
+            byDay[key] = daily
+        }
+
+        return byDay.values.sorted { $0.date < $1.date }
+    }
+
+    /// Parser separado para poder probar el formato con datos sintéticos sin
+    /// leer ficheros reales ni contenido de conversaciones.
+    public static func parse(eventsData: Data, cutoff: Date) -> DailyUsage? {
+        guard let text = String(data: eventsData, encoding: .utf8) else { return nil }
+
+        var latest: (shutdownAt: Date, sessionDate: Date, modelMetrics: [String: Any])?
+        for line in text.split(separator: "\n") {
+            guard line.contains("session.shutdown") else { continue }
+            let lineData = Data(line.utf8)
+            guard let event = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                  event["type"] as? String == "session.shutdown",
+                  let payload = event["data"] as? [String: Any],
+                  let modelMetrics = payload["modelMetrics"] as? [String: Any],
+                  !modelMetrics.isEmpty else {
+                continue
+            }
+
+            let eventTime = (event["timestamp"] as? String).flatMap(DateUtils.parseISO)
+            let sessionDate = dateFromMilliseconds(payload["sessionStartTime"]) ?? eventTime
+            guard let sessionDate, sessionDate >= cutoff else { continue }
+            let shutdownAt = eventTime ?? sessionDate
+            if latest == nil || shutdownAt >= latest!.shutdownAt {
+                latest = (shutdownAt, sessionDate, modelMetrics)
+            }
+        }
+
+        guard let latest else { return nil }
+        var totalTokens = TokenBreakdown.zero
+        var models: [ModelUsage] = []
+
+        for (model, rawMetrics) in latest.modelMetrics {
+            guard let metrics = rawMetrics as? [String: Any] else { continue }
+            let usage = metrics["usage"] as? [String: Any] ?? [:]
+            let tokens = TokenBreakdown(
+                input: intValue(usage["inputTokens"]),
+                output: intValue(usage["outputTokens"]),
+                cacheRead: intValue(usage["cacheReadTokens"]),
+                cacheWrite: intValue(usage["cacheWriteTokens"]),
+                unknown: intValue(usage["reasoningTokens"])
+            )
+            let nanoAIU = doubleValue(metrics["totalNanoAiu"])
+            guard tokens.total > 0 || nanoAIU > 0 else { continue }
+
+            totalTokens += tokens
+            models.append(ModelUsage(
+                model: "Copilot app/CLI · \(model)",
+                tokens: tokens,
+                costUSD: nanoAIU / 1_000_000_000 * PricingCatalog.copilotCreditUSD
+            ))
+        }
+
+        guard !models.isEmpty else { return nil }
+        models.sort { ($0.costUSD ?? 0) > ($1.costUSD ?? 0) }
+        return DailyUsage(
+            date: DateUtils.startOfDay(latest.sessionDate),
+            provider: .copilot,
+            tokens: totalTokens,
+            models: models
+        )
+    }
+
+    private static func mergeModels(_ existing: [ModelUsage], _ incoming: [ModelUsage]) -> [ModelUsage] {
+        var byModel = Dictionary(uniqueKeysWithValues: existing.map { ($0.model, $0) })
+        for item in incoming {
+            guard var current = byModel[item.model] else {
+                byModel[item.model] = item
+                continue
+            }
+            current.tokens += item.tokens
+            if let currentCost = current.costUSD, let incomingCost = item.costUSD {
+                current.costUSD = currentCost + incomingCost
+            } else if current.costUSD == nil {
+                current.costUSD = item.costUSD
+            }
+            byModel[item.model] = current
+        }
+        return byModel.values.sorted { ($0.costUSD ?? 0) > ($1.costUSD ?? 0) }
+    }
+
+    private static func dateFromMilliseconds(_ value: Any?) -> Date? {
+        guard let milliseconds = optionalDouble(value), milliseconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: milliseconds / 1_000)
+    }
+
+    private static func intValue(_ value: Any?) -> Int {
+        if let number = value as? NSNumber { return max(0, number.intValue) }
+        if let int = value as? Int { return max(0, int) }
+        if let double = value as? Double { return max(0, Int(double)) }
+        if let string = value as? String { return max(0, Int(string) ?? 0) }
+        return 0
+    }
+
+    private static func doubleValue(_ value: Any?) -> Double {
+        optionalDouble(value) ?? 0
+    }
+
+    private static func optionalDouble(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let double = value as? Double { return double }
+        if let int = value as? Int { return Double(int) }
+        if let string = value as? String { return Double(string) }
+        return nil
     }
 }
 
@@ -331,6 +515,35 @@ public enum ClaudeTranscriptScanner {
 
 public enum OpenCodeHistoryLoader {
     public static func load(days: Int = 120) -> [DailyUsage] {
+        load(
+            days: days,
+            provider: .opencodeGo,
+            providerFilter: "model LIKE '%opencode-go%'",
+            modelPrefix: nil,
+            includeDailyCost: true
+        )
+    }
+
+    /// Uso de GitHub Copilot cuando se invoca como proveedor desde OpenCode.
+    /// El coste de la tabla local es una estimación de OpenCode, no los AI
+    /// credits facturados por GitHub.
+    public static func loadCopilot(days: Int = 180) -> [DailyUsage] {
+        load(
+            days: days,
+            provider: .copilot,
+            providerFilter: "json_extract(model,'$.providerID') = 'github-copilot'",
+            modelPrefix: "OpenCode · ",
+            includeDailyCost: false
+        )
+    }
+
+    private static func load(
+        days: Int,
+        provider: ProviderID,
+        providerFilter: String,
+        modelPrefix: String?,
+        includeDailyCost: Bool
+    ) -> [DailyUsage] {
         let database = OpenCodePaths.databaseFile
         guard FileManager.default.fileExists(atPath: database.path) else { return [] }
 
@@ -342,11 +555,11 @@ public enum OpenCodeHistoryLoader {
                COALESCE(SUM(tokens_output),0) AS output,
                COALESCE(SUM(tokens_cache_read),0) AS cache_read,
                COALESCE(SUM(tokens_cache_write),0) AS cache_write
-        FROM session
-        WHERE time_created >= (strftime('%s','now','-\(days) days')*1000)
-          AND model LIKE '%opencode-go%'
-        GROUP BY day, model_id
-        ORDER BY day ASC;
+         FROM session
+         WHERE time_created >= (strftime('%s','now','-\(days) days')*1000)
+           AND \(providerFilter)
+         GROUP BY day, model_id
+         ORDER BY day ASC;
         """
 
         guard let sqlite = ProcessRunner.findExecutable("sqlite3"),
@@ -361,7 +574,8 @@ public enum OpenCodeHistoryLoader {
             guard let day = row["day"] as? String,
                   let date = DateUtils.parseDay(day) else { continue }
 
-            let model = row["model_id"] as? String ?? "unknown"
+            let rawModel = row["model_id"] as? String ?? "unknown"
+            let model = (modelPrefix ?? "") + rawModel
             let tokens = TokenBreakdown(
                 input: intValue(row["input"]),
                 output: intValue(row["output"]),
@@ -372,13 +586,15 @@ public enum OpenCodeHistoryLoader {
 
             var usage = byDay[day] ?? DailyUsage(
                 date: date,
-                provider: .opencodeGo,
+                provider: provider,
                 tokens: .zero,
-                costUSD: 0,
+                costUSD: includeDailyCost ? 0 : nil,
                 models: []
             )
             usage.tokens += tokens
-            usage.costUSD = (usage.costUSD ?? 0) + cost
+            if includeDailyCost {
+                usage.costUSD = (usage.costUSD ?? 0) + cost
+            }
             usage.models.append(ModelUsage(model: model, tokens: tokens, costUSD: cost))
             byDay[day] = usage
         }
@@ -403,5 +619,60 @@ public enum OpenCodeHistoryLoader {
         if let double = value as? Double { return double }
         if let string = value as? String { return Double(string) ?? 0 }
         return 0
+    }
+}
+
+/// Combina el uso local de Copilot app/CLI con las sesiones de OpenCode que
+/// llaman a GitHub Copilot como proveedor. El total de AI credits del ciclo
+/// sigue viniendo de la API de Copilot; estos datos solo completan el historial
+/// por modelo.
+public enum CopilotModelHistoryLoader {
+    public static func load(
+        days: Int = 180,
+        now: Date = Date(),
+        sessionStateDirectory: URL = CopilotPaths.sessionStateDirectory
+    ) -> [DailyUsage] {
+        let sources = CopilotSessionHistoryLoader.load(
+            days: days,
+            now: now,
+            sessionStateDirectory: sessionStateDirectory
+        ) + OpenCodeHistoryLoader.loadCopilot(days: days)
+
+        var byDay: [String: DailyUsage] = [:]
+        for incoming in sources {
+            let key = DateUtils.dayKey(incoming.date)
+            var daily = byDay[key] ?? DailyUsage(
+                date: incoming.date,
+                provider: .copilot
+            )
+            daily.tokens += incoming.tokens
+            daily.models = mergeModels(daily.models, incoming.models)
+            byDay[key] = daily
+        }
+
+        return byDay.values.sorted { $0.date < $1.date }
+    }
+
+    private static func mergeModels(_ existing: [ModelUsage], _ incoming: [ModelUsage]) -> [ModelUsage] {
+        var byModel = Dictionary(uniqueKeysWithValues: existing.map { ($0.model, $0) })
+        for item in incoming {
+            guard var current = byModel[item.model] else {
+                byModel[item.model] = item
+                continue
+            }
+            current.tokens += item.tokens
+            if let currentCost = current.costUSD, let incomingCost = item.costUSD {
+                current.costUSD = currentCost + incomingCost
+            } else if current.costUSD == nil {
+                current.costUSD = item.costUSD
+            }
+            byModel[item.model] = current
+        }
+        return byModel.values.sorted {
+            if ($0.costUSD ?? 0) != ($1.costUSD ?? 0) {
+                return ($0.costUSD ?? 0) > ($1.costUSD ?? 0)
+            }
+            return $0.tokens.total > $1.tokens.total
+        }
     }
 }
