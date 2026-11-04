@@ -245,7 +245,9 @@ struct PopoverView: View {
                     Text(Format.money(model.totalUsageValue, settings: model.settings))
                         .font(.title3.weight(.semibold))
                         .monospacedDigit()
-                    Text("estimado, no facturado")
+                    Text(model.activeProviders.contains(.copilot)
+                         ? "mes actual · Copilot: ciclo de cuota"
+                         : "mes actual · estimado, no facturado")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }

@@ -76,7 +76,7 @@ struct SettingsView: View {
             Toggle("Mostrar valor de uso estimado", isOn: $model.settings.showEstimates)
 
             Toggle("Recomendaciones de modelos (beta)", isOn: $model.modelRecommendationsEnabled)
-            Text("Sugerencias por contexto, recencia y precio. Modelos con tarifa de los últimos 6 meses y no deprecated; los gratuitos solo se excluyen en OpenCode Go por su política de uso de datos.")
+            Text("Sugerencias por contexto, actualidad, precio y capacidad mensual estimada. En OpenCode Go se ponderan los límites del plan Go/Go Plus y las solicitudes mensuales típicas. Solo modelos con tarifa de los últimos 6 meses y no deprecated; los gratuitos se excluyen en OpenCode Go por su política de uso de datos.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -101,7 +101,7 @@ Para tenerla siempre a mano, arrastra `Usage Tracker.app` a `/Applications`. El 
 |---|---|
 | **Panel compacto** | Al hacer clic en el icono se abre el panel, con pestañas **Uso** y **Modelos**, refresco y acceso a los ajustes completos. |
 | **Cuota actual** | Ventanas de uso de cada proveedor (5 h, semanal, mensual…), porcentaje consumido, cuenta atrás hasta el reinicio y previsión de consumo al final de la ventana. |
-| **Valor de uso** | Coste estimado. En Anthropic (Claude Code) y OpenCode, los tokens de los últimos 30 días por las tarifas públicas. En Copilot, los AI credits del ciclo de cuota actual. |
+| **Valor de uso** | El card total resume el mes natural actual. El desglose inferior cubre los últimos 30 días. Anthropic/OpenCode son estimaciones por tarifas públicas; LiteLLM usa el gasto real; Copilot muestra AI credits del ciclo de cuota actual. |
 | **Catálogo de modelos** | Modelos de proveedores con suscripción activa, contexto, precio cobrado y precio de lista de entrada/salida y caché. En LiteLLM muestra descuentos/campañas y marca como **Gratis** las rutas casi a coste cero. |
 | **Recomendaciones (beta)** | Hasta 3 modelos por proveedor para Ultra, Medium y Light work, con topes de precio por 1M. En LiteLLM combina precio real del deployment con fecha, estado y capacidades de `models.dev`; incluye rutas gratis. Solo se excluyen los modelos gratuitos de OpenCode Go por su política de uso de datos. |
 | **Historial local Copilot (beta)** | Opción opt-in, desactivada por defecto, en **Ajustes → General**. Añade uso por modelo de Copilot app/CLI y de OpenCode cuando usa GitHub Copilot, sin conservar ni enviar contenido de conversaciones. |
@@ -190,7 +190,7 @@ Para desarrollo local, copia `Resources/Endpoints.example.plist` a `Resources/En
 - **OpenCode Go**: el plan (Go / Go Plus) se elige manualmente; la API de uso no lo devuelve.
 - **LiteLLM**: el portal de cuenta suele retrasar los datos alrededor de una hora. El inicio de sesión se realiza en WebKit; si la sesión requiere interacción, hay que volver a iniciar sesión desde el aviso de Resumen o desde Suscripciones. Sin sesión SSO, la clave LiteLLM solo permite mostrar el consumo y el límite del presupuesto (incluido cuando el proxy responde 422 por exceso); no ofrece tier, reinicio, uso diario ni desglose por modelo.
 - **Catálogo de modelos**: se actualiza como máximo una vez al día. Un modelo muy reciente puede aparecer en vivo sin precio publicado hasta que `models.dev` lo indexe. Los modelos gratuitos publicados en `models.dev` se muestran aunque el listado en vivo de OpenCode todavía no los incluya. `models.dev` tampoco publica políticas de datos, así que la app no puede indicar si un modelo entrena con tus datos; consulta la política del proveedor.
-- **Recomendaciones**: usan `release_date`/`last_updated` de `models.dev`. Si un modelo no tiene fecha, no se recomienda. Los modelos `deprecated` se excluyen, aunque pueden seguir apareciendo en la lista completa. Los topes por 1M (entrada/salida) dependen del proveedor: en **Anthropic** y **Copilot**, Light ≤ 0,50/2,50 USD, Medium ≤ 2,50/12,50 USD y Ultra ≤ 5/25 USD; en **OpenCode Go**, Light ≤ 0,40/1,60 USD, Medium ≤ 1,50/6 USD y Ultra ≤ 2/10 USD. La feature flag está en **Ajustes → General → Recomendaciones de modelos (beta)**.
+- **Recomendaciones**: usan `release_date`/`last_updated` de `models.dev`. Si un modelo no tiene fecha, no se recomienda. Los modelos `deprecated` se excluyen, aunque pueden seguir apareciendo en la lista completa. Los topes por 1M (entrada/salida) dependen del proveedor: en **Anthropic** y **Copilot**, Light ≤ 0,50/2,50 USD, Medium ≤ 2,50/12,50 USD y Ultra ≤ 5/25 USD; en **OpenCode Go**, Light ≤ 0,40/1,60 USD, Medium ≤ 1,50/6 USD y Ultra ≤ 2/10 USD. Además, se pondera la capacidad mensual publicada para Go/Go Plus, que se refresca diariamente desde la fuente pública del Console (con datos locales de respaldo si no está disponible). Las estimaciones pueden cambiar y el uso real varía. La feature flag está en **Ajustes → General → Recomendaciones de modelos (beta)**.
 - **Precios**: son de referencia y se pueden editar por suscripción. La conversión a EUR usa un tipo de cambio interno fijo (0,92); no es configurable desde la interfaz.
 - **Firma**: la app se firma en ad-hoc; al moverla o reconstruirla macOS puede volver a pedir permisos de Keychain o notificaciones.
 - Las notificaciones requieren autorización; si se deniegan, se usa `osascript` como respaldo.
@@ -204,7 +204,7 @@ swift run UsageTrackerSelfTest   # comprobaciones del núcleo
 open "Usage Tracker.app"
 ```
 
-Ejecuta 288 comprobaciones sobre previsiones, alertas, fusión de historial, precios dinámicos, catálogo de modelos, recomendaciones, actualizaciones, detección de planes, formato y persistencia, incluida la compatibilidad con los ajustes antiguos. No toca credenciales ni red.
+Ejecuta 314 comprobaciones sobre previsiones, alertas, fusión de historial, precios dinámicos, catálogo de modelos, recomendaciones, actualizaciones, detección de planes, formato y persistencia, incluida la compatibilidad con los ajustes antiguos. No toca credenciales ni red.
 
 ```
 Sources/UsageTrackerCore/     Modelos, catálogo, credenciales, clientes HTTP, historial, alertas, persistencia
@@ -224,8 +224,8 @@ build.sh                      Compila, empaqueta y firma Usage Tracker.app
 El workflow `.github/workflows/release.yml` se dispara con tags `v*`:
 
 ```bash
-git tag v0.3.2
-git push origin v0.3.2
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 Compila, ejecuta los self-tests, genera el DMG y crea la GitHub Release. También se puede lanzar manualmente desde Actions indicando la versión; en ese caso deja el DMG como artifact pero no publica una release.

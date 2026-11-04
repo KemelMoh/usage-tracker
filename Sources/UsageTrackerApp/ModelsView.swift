@@ -20,8 +20,8 @@ struct ModelsCatalogView: View {
         model.recommendationIndex
     }
 
-    private var recommendationByModelID: [String: WorkloadBadge] {
-        recommendationIndex.badgeByModelID
+    private var recommendationByModelID: [String: ModelRecommendation] {
+        recommendationIndex.recommendationByModelID
     }
 
     private var providersWithoutRecommendations: [ProviderID] {
@@ -373,8 +373,8 @@ struct ModelsCatalogView: View {
                 }
 
                 HStack(spacing: 6) {
-                    if let badge = recommendationByModelID[entry.id] {
-                        recommendationBadge(badge, provider: entry.provider)
+                    if let recommendation = recommendationByModelID[entry.id] {
+                        recommendationBadge(recommendation)
                     }
                     if entry.discount != nil, let listPrice = listPriceLine(entry) {
                         Text(listPrice)
@@ -437,6 +437,26 @@ struct ModelsCatalogView: View {
             }
             if let output = entry.maxOutput {
                 detailLine("Salida máxima", "\(Format.tokens(output)) tokens")
+            }
+            if entry.provider == .opencodeGo {
+                let planName = model.subscription(for: .opencodeGo).planName
+                if let allowance = OpenCodeGoUsageLimits.allowance(
+                    for: entry.modelID,
+                    planName: planName,
+                    limits: model.modelCatalog?.openCodeGoLimits
+                ) {
+                    if allowance.isUnlimited {
+                        detailLine("Límite mensual · \(planName)", "Ilimitado")
+                    } else if let limit = allowance.monthlyLimitUSD {
+                        detailLine(
+                            "Límite mensual · \(planName)",
+                            "$\(String(format: "%.0f", limit)) USD equivalentes"
+                        )
+                    }
+                    if let requests = allowance.estimatedRequestsPerMonth {
+                        detailLine("Solicitudes estimadas/mes", requests.formatted())
+                    }
+                }
             }
             if !entry.hasPublishedPrice {
                 Text("models.dev no publica tarifa para este modelo.")
@@ -535,8 +555,19 @@ struct ModelsCatalogView: View {
         .accessibilityLabel("Modelo gratuito")
     }
 
-    private func recommendationBadge(_ badge: WorkloadBadge, provider: ProviderID) -> some View {
+    private func recommendationBadge(_ recommendation: ModelRecommendation) -> some View {
+        let badge = recommendation.badge
+        let provider = recommendation.model.provider
         let cap = WorkloadPriceCaps.cap(badge, for: provider)
+        let monthlyDetails: String
+        if provider == .opencodeGo, let limit = recommendation.monthlyLimitUSD {
+            let planName = model.subscription(for: .opencodeGo).planName
+            let requests = recommendation.estimatedRequestsPerMonth
+                .map { "; aprox. \($0.formatted()) solicitudes/mes" } ?? ""
+            monthlyDetails = " Plan \(planName): límite mensual $\(String(format: "%.0f", limit)) USD equivalentes\(requests)."
+        } else {
+            monthlyDetails = ""
+        }
         return HStack(spacing: 3) {
             Image(systemName: badge.symbolName)
             Text(badge.title)
@@ -546,7 +577,7 @@ struct ModelsCatalogView: View {
         .padding(.vertical, 1)
         .background(recommendationColor(badge).opacity(0.15), in: Capsule())
         .foregroundStyle(recommendationColor(badge))
-        .help("Recomendado para \(badge.title.lowercased()). Tope: \(String(format: "$%.2f", cap.maxInputPerMillion)) entrada / \(String(format: "$%.2f", cap.maxOutputPerMillion)) salida por 1M.")
+        .help("Recomendado para \(badge.title.lowercased()). Tope: \(String(format: "$%.2f", cap.maxInputPerMillion)) entrada / \(String(format: "$%.2f", cap.maxOutputPerMillion)) salida por 1M.\(monthlyDetails)")
         .accessibilityLabel("Recomendado: \(badge.title)")
     }
 
@@ -597,6 +628,10 @@ struct ModelsCatalogView: View {
     private var footnote: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Precios en USD por 1M de tokens, según models.dev. Pueden no coincidir con tu factura.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("OpenCode Go: límites y solicitudes mensuales estimados por modelo y plan, según la tabla oficial; el uso real varía.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)

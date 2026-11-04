@@ -941,6 +941,123 @@ checkClose(
     1.60,
     "el tope light de OpenCode Go es $1.60 de salida"
 )
+
+let deepSeekGoAllowance = OpenCodeGoUsageLimits.allowance(
+    for: "deepseek-v4.1-flash",
+    planName: "Go"
+)
+checkClose(
+    deepSeekGoAllowance?.monthlyLimitUSD ?? 0,
+    100,
+    "DeepSeek Flash tiene $100 de límite mensual en Go"
+)
+checkEqual(
+    deepSeekGoAllowance?.estimatedRequestsPerMonth ?? 0,
+    216_670,
+    "DeepSeek Flash refleja la estimación mensual publicada para Go"
+)
+let deepSeekGoPlusAllowance = OpenCodeGoUsageLimits.allowance(
+    for: "deepseek-v4.1-flash",
+    planName: "Go Plus"
+)
+checkClose(
+    deepSeekGoPlusAllowance?.monthlyLimitUSD ?? 0,
+    200,
+    "DeepSeek Flash tiene $200 de límite mensual en Go Plus"
+)
+
+let goLimitsSourceFixture = """
+export const goModels: GoModel[] = [
+  { id: "glm-5.3-flash", requests: 100, allowance: 60 },
+  { id: "deepseek-flash", requests: 200, allowance: 88 },
+].sort((a, b) => a.requests - b.requests)
+
+const plusLimits: Record<string, [number, number]> = {
+  "glm-5.3-flash": [300, 180],
+  "deepseek-flash": [1000, 188],
+}
+"""
+if let parsedGoLimits = try? OpenCodeGoLimitsParser.parse(source: goLimitsSourceFixture),
+   let parsedDeepSeekLimits = parsedGoLimits["deepseek-v4.1-flash"] {
+    checkClose(
+        parsedDeepSeekLimits.go.monthlyLimitUSD ?? 0,
+        88,
+        "el parser remoto obtiene el allowance Go"
+    )
+    checkEqual(
+        parsedDeepSeekLimits.go.estimatedRequestsPerMonth,
+        1_000,
+        "el parser estima requests mensuales desde la ventana de 5 horas"
+    )
+    checkClose(
+        parsedDeepSeekLimits.goPlus.monthlyLimitUSD ?? 0,
+        188,
+        "el parser remoto obtiene el allowance Go Plus"
+    )
+    let mergedGoLimits = OpenCodeGoUsageLimits.merged(with: parsedGoLimits)
+    checkClose(
+        mergedGoLimits["deepseek-v4.1-flash"]?.go.monthlyLimitUSD ?? 0,
+        88,
+        "los límites remotos sustituyen el valor local cuando se descargan"
+    )
+} else {
+    check(false, "el parser remoto reconoce las tablas de límites de OpenCode Go")
+}
+
+// Aunque DeepSeek Flash cuesta algo más por salida que GLM Flash, su mayor
+// allowance eleva mucho la estimación de uso mensual y debe influir en la
+// recomendación cuando ambos compiten por la misma banda de precio.
+let quotaAwareModels = [
+    recommendationModel(
+        id: "glm-5.3-flash",
+        input: 0.15,
+        output: 0.5,
+        context: 1_000_000,
+        releaseDate: "2026-10-25"
+    ),
+    recommendationModel(
+        id: "deepseek-v4.1-flash",
+        input: 0.15,
+        output: 0.6,
+        context: 1_000_000,
+        releaseDate: "2026-10-25"
+    )
+]
+let quotaAwareGoRecommendations = ModelRecommender.recommendations(
+    for: .opencodeGo,
+    from: quotaAwareModels,
+    now: recommendationNow,
+    planName: "Go"
+)
+let quotaAwareLightRecommendation = quotaAwareGoRecommendations.first { $0.badge == .light }
+checkEqual(
+    quotaAwareLightRecommendation?.model.modelID,
+    "deepseek-v4.1-flash",
+    "la capacidad mensual puede compensar un coste por request ligeramente mayor"
+)
+checkEqual(
+    quotaAwareLightRecommendation?.estimatedRequestsPerMonth,
+    216_670,
+    "la recomendación expone la estimación mensual del plan"
+)
+let quotaAwareGoPlusRecommendations = ModelRecommender.recommendations(
+    for: .opencodeGo,
+    from: quotaAwareModels,
+    now: recommendationNow,
+    planName: "Go Plus"
+)
+let quotaAwareGoPlusLight = quotaAwareGoPlusRecommendations.first { $0.badge == .light }
+checkClose(
+    quotaAwareGoPlusLight?.monthlyLimitUSD ?? 0,
+    200,
+    "la recomendación usa el límite del plan Go Plus seleccionado"
+)
+checkEqual(
+    quotaAwareGoPlusLight?.estimatedRequestsPerMonth,
+    433_330,
+    "la recomendación usa las solicitudes estimadas de Go Plus"
+)
+
 checkClose(
     WorkloadPriceCaps.cap(.ultra, for: .claude).maxInputPerMillion,
     5.00,

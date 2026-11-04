@@ -28,6 +28,10 @@ final class AppModel: ObservableObject {
                 // refresco en curso, para no mostrar datos antiguos.
                 Task { await refreshAfterActivation() }
             }
+            if oldValue.subscription(for: .opencodeGo)?.planName
+                != settings.subscription(for: .opencodeGo)?.planName {
+                rebuildRecommendationIndex()
+            }
             scheduleSave()
         }
     }
@@ -131,11 +135,17 @@ final class AppModel: ObservableObject {
             ModelCatalog(
                 fetchedAt: catalog.fetchedAt,
                 models: ModelCatalogService.sorted(catalog.models),
-                sourceVersion: catalog.sourceVersion
+                sourceVersion: catalog.sourceVersion,
+                openCodeGoLimits: catalog.openCodeGoLimits
             )
         }
         self.recommendationIndex = modelRecommendationsEnabled
-            ? RecommendationIndex.build(from: catalogModels, now: clock.now)
+            ? RecommendationIndex.build(
+                from: catalogModels,
+                now: clock.now,
+                opencodeGoPlanName: self.settings.subscription(for: .opencodeGo)?.planName ?? "Go",
+                opencodeGoLimits: self.modelCatalog?.openCodeGoLimits
+            )
             : .empty
 
         let launchAtLoginIsEnabled = SMAppService.mainApp.status == .enabled
@@ -241,7 +251,12 @@ final class AppModel: ObservableObject {
             recommendationIndex = .empty
             return
         }
-        recommendationIndex = RecommendationIndex.build(from: catalogModels, now: clock.now)
+        recommendationIndex = RecommendationIndex.build(
+            from: catalogModels,
+            now: clock.now,
+            opencodeGoPlanName: subscription(for: .opencodeGo).planName,
+            opencodeGoLimits: modelCatalog?.openCodeGoLimits
+        )
     }
 
     func subscription(for provider: ProviderID) -> Subscription {
@@ -272,6 +287,10 @@ final class AppModel: ObservableObject {
     }
 
     func usageValue(for provider: ProviderID) -> Double {
+        usageValue(for: provider, since: currentMonthStart)
+    }
+
+    private func usageValue(for provider: ProviderID, since cutoff: Date) -> Double {
         if provider == .copilot {
             // El acumulado de AI credits del ciclo es el unico dato fiable
             // del consumo. El historial diario solo se llena desde que la app
@@ -279,23 +298,31 @@ final class AppModel: ObservableObject {
             return CopilotHistoryMerger.usageValue(snapshot: snapshots[.copilot])
         }
 
-        let cutoff = DateUtils.monthsAgo(1)
         return (history[provider] ?? [])
             .filter { $0.date >= cutoff }
             .compactMap(\.costUSD)
             .reduce(0, +)
     }
 
-    /// Valor de uso por proveedor en una sola pasada sobre el historial.
+    private var currentMonthStart: Date {
+        let calendar = Calendar.current
+        return calendar.date(
+            from: calendar.dateComponents([.year, .month], from: clock.now)
+        ) ?? DateUtils.startOfDay(clock.now)
+    }
+
+    /// Valor por proveedor para el desglose de los últimos 30 días.
     ///
-    /// `usageValue(for:)` filtra el historial entero por cada proveedor, y
-    /// llamarlo para los tres providers repetía ese trabajo tres veces por
-    /// cada render del resumen.
+    /// Copilot sigue representando los AI credits del ciclo de cuota actual,
+    /// porque la API no ofrece su uso por día desde el inicio del mes.
     var usageValues: [ProviderID: Double] {
-        let cutoff = DateUtils.monthsAgo(1)
+        aggregatedUsageValues(since: DateUtils.daysAgo(30, from: clock.now))
+    }
+
+    private func aggregatedUsageValues(since cutoff: Date) -> [ProviderID: Double] {
         var values: [ProviderID: Double] = [:]
 
-        values[.copilot] = CopilotHistoryMerger.usageValue(snapshot: snapshots[.copilot])
+        values[.copilot] = usageValue(for: .copilot, since: cutoff)
 
         for (provider, entries) in history where provider != .copilot {
             var total = 0.0
@@ -307,8 +334,9 @@ final class AppModel: ObservableObject {
         return values
     }
 
+    /// Total del mes natural actual; Copilot conserva el ciclo de cuota actual.
     var totalUsageValue: Double {
-        let values = usageValues
+        let values = aggregatedUsageValues(since: currentMonthStart)
         return ProviderID.allCases
             .filter { subscription(for: $0).isActive }
             .reduce(0) { $0 + (values[$1] ?? 0) }
@@ -549,7 +577,9 @@ final class AppModel: ObservableObject {
         defer { isCatalogLoading = false }
 
         do {
-            let catalog = try await ModelCatalogService.fetch()
+            let catalog = try await ModelCatalogService.fetch(
+                previousOpenCodeGoLimits: modelCatalog?.openCodeGoLimits
+            )
             guard !catalog.models.isEmpty else {
                 throw ProviderError.decoding("El catálogo de modelos está vacío.")
             }

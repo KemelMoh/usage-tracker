@@ -112,22 +112,27 @@ public struct CatalogModel: Codable, Identifiable, Hashable, Sendable {
 
 public struct ModelCatalog: Codable, Sendable {
     /// Incremented when persisted catalog entries gain new enrichments such as
-    /// LiteLLM deployment/list prices and recommendation metadata.
-    public static let currentSourceVersion = 2
+    /// LiteLLM prices, OpenCode Go limits, and recommendation metadata.
+    public static let currentSourceVersion = 3
 
     public var fetchedAt: Date
     public var models: [CatalogModel]
     /// Optional for backwards-compatible decoding of older persisted catalogs.
     public var sourceVersion: Int?
+    /// Plan-specific monthly OpenCode Go allowances, refreshed from its public
+    /// Console source and bundled as a fallback.
+    public var openCodeGoLimits: [String: OpenCodeGoPlanLimits]?
 
     public init(
         fetchedAt: Date = Date(),
         models: [CatalogModel] = [],
-        sourceVersion: Int? = currentSourceVersion
+        sourceVersion: Int? = currentSourceVersion,
+        openCodeGoLimits: [String: OpenCodeGoPlanLimits]? = nil
     ) {
         self.fetchedAt = fetchedAt
         self.models = models
         self.sourceVersion = sourceVersion
+        self.openCodeGoLimits = openCodeGoLimits
     }
 
     public var isEmpty: Bool { models.isEmpty }
@@ -439,15 +444,23 @@ public enum ModelCatalogService {
         return false
     }
 
-    public static func fetch() async throws -> ModelCatalog {
+    public static func fetch(
+        previousOpenCodeGoLimits: [String: OpenCodeGoPlanLimits]? = nil
+    ) async throws -> ModelCatalog {
         async let devDataTask = ModelsDevClient.fetchData()
         async let liveTask = OpenCodeModelsClient().fetchIDs()
         async let liteLLMTask = LiteLLMModelsClient.fetchModels()
+        async let openCodeGoLimitsTask = try? OpenCodeGoLimitsClient.fetch()
 
         let devData = try? await devDataTask
         let devModels = devData.flatMap { try? ModelsDevParser.parse(data: $0) } ?? []
         let liveIDs = (try? await liveTask) ?? []
         let liteLLMModels = (try? await liteLLMTask) ?? []
+        let openCodeGoLimits = await openCodeGoLimitsTask
+        var knownGoLimits = OpenCodeGoUsageLimits.merged(with: previousOpenCodeGoLimits)
+        for (modelID, limits) in openCodeGoLimits ?? [:] {
+            knownGoLimits[OpenCodeGoUsageLimits.normalizedModelID(modelID)] = limits
+        }
         let enrichedLiteLLMModels = devData.map {
             ModelsDevParser.enrichLiteLLMModels(liteLLMModels, from: $0)
         } ?? liteLLMModels
@@ -461,7 +474,8 @@ public enum ModelCatalogService {
         return makeCatalog(
             devModels: devModels,
             openCodeLiveIDs: liveIDs,
-            liteLLMModels: enrichedLiteLLMModels
+            liteLLMModels: enrichedLiteLLMModels,
+            openCodeGoLimits: knownGoLimits
         )
     }
 
@@ -470,7 +484,8 @@ public enum ModelCatalogService {
     public static func makeCatalog(
         devModels: [CatalogModel],
         openCodeLiveIDs: [String],
-        liteLLMModels: [CatalogModel] = []
+        liteLLMModels: [CatalogModel] = [],
+        openCodeGoLimits: [String: OpenCodeGoPlanLimits]? = nil
     ) -> ModelCatalog {
         var result: [CatalogModel] = []
 
@@ -509,7 +524,10 @@ public enum ModelCatalogService {
 
         result.append(contentsOf: devModels.filter { $0.provider != .opencodeGo })
         result.append(contentsOf: liteLLMModels.filter { $0.provider == .liteLLM })
-        return ModelCatalog(models: sorted(result))
+        return ModelCatalog(
+            models: sorted(result),
+            openCodeGoLimits: OpenCodeGoUsageLimits.merged(with: openCodeGoLimits)
+        )
     }
 
     public static func sorted(_ models: [CatalogModel]) -> [CatalogModel] {

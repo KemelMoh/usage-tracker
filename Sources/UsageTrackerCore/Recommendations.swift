@@ -77,12 +77,23 @@ public enum WorkloadPriceCaps {
 public struct ModelRecommendation: Identifiable, Hashable, Sendable {
     public let model: CatalogModel
     public let badge: WorkloadBadge
+    /// Published OpenCode Go allowance for the selected plan, in USD-equivalent.
+    public let monthlyLimitUSD: Double?
+    /// Official typical-use estimate; actual monthly requests vary by workload.
+    public let estimatedRequestsPerMonth: Int?
 
     public var id: String { "\(model.id)#\(badge.rawValue)" }
 
-    public init(model: CatalogModel, badge: WorkloadBadge) {
+    public init(
+        model: CatalogModel,
+        badge: WorkloadBadge,
+        monthlyLimitUSD: Double? = nil,
+        estimatedRequestsPerMonth: Int? = nil
+    ) {
         self.model = model
         self.badge = badge
+        self.monthlyLimitUSD = monthlyLimitUSD
+        self.estimatedRequestsPerMonth = estimatedRequestsPerMonth
     }
 }
 
@@ -94,6 +105,8 @@ public struct ModelRecommendation: Identifiable, Hashable, Sendable {
 public struct RecommendationIndex: Sendable {
     /// Recomendaciones agrupadas por proveedor.
     public let byProvider: [ProviderID: [ModelRecommendation]]
+    /// Recomendación completa de cada modelo, indexada por id.
+    public let recommendationByModelID: [String: ModelRecommendation]
     /// Badge de cada modelo recomendado, indexado por id de modelo.
     public let badgeByModelID: [String: WorkloadBadge]
     /// Posición de cada modelo recomendado dentro de su proveedor.
@@ -108,14 +121,17 @@ public struct RecommendationIndex: Sendable {
     public init(byProvider: [ProviderID: [ModelRecommendation]]) {
         self.byProvider = byProvider
 
+        var recommendationByModelID: [String: ModelRecommendation] = [:]
         var badgeByModelID: [String: WorkloadBadge] = [:]
         var orderByModelID: [String: Int] = [:]
         for recommendations in byProvider.values {
             for (index, recommendation) in recommendations.enumerated() {
+                recommendationByModelID[recommendation.model.id] = recommendation
                 badgeByModelID[recommendation.model.id] = recommendation.badge
                 orderByModelID[recommendation.model.id] = index
             }
         }
+        self.recommendationByModelID = recommendationByModelID
         self.badgeByModelID = badgeByModelID
         self.orderByModelID = orderByModelID
         self.recommendedModelIDs = Set(badgeByModelID.keys)
@@ -127,7 +143,9 @@ public struct RecommendationIndex: Sendable {
     /// Calcula el índice para todos los proveedores de un catálogo.
     public static func build(
         from models: [CatalogModel],
-        now: Date = Date()
+        now: Date = Date(),
+        opencodeGoPlanName: String = "Go",
+        opencodeGoLimits: [String: OpenCodeGoPlanLimits]? = nil
     ) -> RecommendationIndex {
         // El catálogo se agrupa una sola vez por proveedor. Antes cada
         // proveedor recorría la lista entera, así que el trabajo crecía con el
@@ -143,7 +161,9 @@ public struct RecommendationIndex: Sendable {
             recommendations[provider] = ModelRecommender.recommendations(
                 for: provider,
                 providerModels: providerModels,
-                now: now
+                now: now,
+                planName: provider == .opencodeGo ? opencodeGoPlanName : nil,
+                openCodeGoLimits: provider == .opencodeGo ? opencodeGoLimits : nil
             )
         }
         return RecommendationIndex(byProvider: recommendations)
@@ -158,12 +178,16 @@ public enum ModelRecommender {
     public static func recommendations(
         for provider: ProviderID,
         from models: [CatalogModel],
-        now: Date = Date()
+        now: Date = Date(),
+        planName: String? = nil,
+        openCodeGoLimits: [String: OpenCodeGoPlanLimits]? = nil
     ) -> [ModelRecommendation] {
         recommendations(
             for: provider,
             providerModels: models.filter { $0.provider == provider },
-            now: now
+            now: now,
+            planName: planName,
+            openCodeGoLimits: openCodeGoLimits
         )
     }
 
@@ -172,7 +196,9 @@ public enum ModelRecommender {
     public static func recommendations(
         for provider: ProviderID,
         providerModels: [CatalogModel],
-        now: Date
+        now: Date,
+        planName: String? = nil,
+        openCodeGoLimits: [String: OpenCodeGoPlanLimits]? = nil
     ) -> [ModelRecommendation] {
         let cutoff = Calendar.current.date(byAdding: .month, value: -6, to: now)
             ?? now.addingTimeInterval(-183 * 86_400)
@@ -199,12 +225,35 @@ public enum ModelRecommender {
 
         guard !eligible.isEmpty else { return [] }
 
+        let effectivePlanName = planName ?? "Go"
+        var allowanceByModelID: [String: OpenCodeGoAllowance] = [:]
+        if provider == .opencodeGo {
+            for model in eligible {
+                if let allowance = OpenCodeGoUsageLimits.allowance(
+                    for: model.modelID,
+                    planName: effectivePlanName,
+                    limits: openCodeGoLimits
+                ) {
+                    allowanceByModelID[model.id] = allowance
+                }
+            }
+        }
+        let monthlyUsageScores = provider == .opencodeGo
+            ? Self.monthlyUsageScores(for: eligible, allowances: allowanceByModelID)
+            : [:]
+
         var candidates = eligible.map { model in
-            Candidate(
+            let allowance = allowanceByModelID[model.id]
+            return Candidate(
                 model: model,
                 cost: cost(for: model),
                 contextScore: contextScore(for: model),
-                recencyScore: recencyScore(for: model, now: now)
+                recencyScore: recencyScore(for: model, now: now),
+                monthlyUsageScore: provider == .opencodeGo
+                    ? (monthlyUsageScores[model.id] ?? 0.5)
+                    : nil,
+                monthlyLimitUSD: allowance?.monthlyLimitUSD,
+                estimatedRequestsPerMonth: allowance?.estimatedRequestsPerMonth
             )
         }
 
@@ -260,7 +309,14 @@ public enum ModelRecommender {
 
         return selected
             .sorted { badgeOrder($0.badge) < badgeOrder($1.badge) }
-            .map { ModelRecommendation(model: $0.candidate.model, badge: $0.badge) }
+            .map {
+                ModelRecommendation(
+                    model: $0.candidate.model,
+                    badge: $0.badge,
+                    monthlyLimitUSD: $0.candidate.monthlyLimitUSD,
+                    estimatedRequestsPerMonth: $0.candidate.estimatedRequestsPerMonth
+                )
+            }
     }
 
     private struct Candidate {
@@ -268,11 +324,45 @@ public enum ModelRecommender {
         let cost: Double
         let contextScore: Double
         let recencyScore: Double
+        let monthlyUsageScore: Double?
+        let monthlyLimitUSD: Double?
+        let estimatedRequestsPerMonth: Int?
 
         /// Capacidad estimada sin usar benchmarks: contexto y recencia.
         var capabilityScore: Double {
             0.65 * contextScore + 0.35 * recencyScore
         }
+
+        /// OpenCode Go recommendations balance capability with usable monthly
+        /// capacity. The official request estimate already reflects each
+        /// model's monthly allowance and typical per-request token costs.
+        var rankingScore: Double {
+            guard let monthlyUsageScore else { return capabilityScore }
+            return 0.60 * capabilityScore + 0.40 * monthlyUsageScore
+        }
+    }
+
+    private static func monthlyUsageScores(
+        for models: [CatalogModel],
+        allowances: [String: OpenCodeGoAllowance]
+    ) -> [String: Double] {
+        let values = models.compactMap { model -> (String, Double)? in
+            guard let requests = allowances[model.id]?.estimatedRequestsPerMonth,
+                  requests > 0 else {
+                return nil
+            }
+            return (model.id, log10(Double(requests)))
+        }
+        guard let minimum = values.map(\.1).min(),
+              let maximum = values.map(\.1).max() else {
+            return [:]
+        }
+        guard maximum - minimum > 0.000_001 else {
+            return Dictionary(uniqueKeysWithValues: values.map { ($0.0, 0.5) })
+        }
+        return Dictionary(uniqueKeysWithValues: values.map { modelID, value in
+            (modelID, clamp((value - minimum) / (maximum - minimum), lower: 0, upper: 1))
+        })
     }
 
     private static func fits(
@@ -299,8 +389,11 @@ public enum ModelRecommender {
             .first
     }
 
-    /// Mejor capacidad; a igualdad, menor precio, más contexto y más reciente.
+    /// Mayor puntuación combinada; a igualdad, mejor capacidad y menor precio.
     private static func isBetter(_ lhs: Candidate, than rhs: Candidate) -> Bool {
+        if abs(lhs.rankingScore - rhs.rankingScore) > 0.000_001 {
+            return lhs.rankingScore > rhs.rankingScore
+        }
         if abs(lhs.capabilityScore - rhs.capabilityScore) > 0.000_001 {
             return lhs.capabilityScore > rhs.capabilityScore
         }

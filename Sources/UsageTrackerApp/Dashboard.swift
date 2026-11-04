@@ -129,7 +129,9 @@ struct OverviewView: View {
                 MetricCard(
                     title: "Valor de uso",
                     value: Format.money(model.totalUsageValue, settings: model.settings),
-                    subtitle: "estimado, no facturado",
+                    subtitle: model.activeProviders.contains(.copilot)
+                        ? "Mes actual · Copilot: ciclo de cuota"
+                        : "Mes actual · estimado, no facturado",
                     symbol: "chart.line.uptrend.xyaxis",
                     color: .green
                 )
@@ -206,7 +208,7 @@ struct OverviewView: View {
                     }
                 }
 
-                Text("El valor de uso de Anthropic (Claude Code) y OpenCode se estima a partir de tokens y precios públicos, en los últimos 30 días. En Copilot son los AI credits consumidos en el ciclo de cuota actual, a 0,01 $ cada uno. En LiteLLM es el gasto real del portal de cuenta.")
+                Text("Tarjeta superior: mes natural actual; Copilot muestra su ciclo de cuota. Desglose: últimos 30 días; Copilot también muestra su ciclo. Anthropic/OpenCode se estiman con tokens y precios públicos; LiteLLM usa el gasto real del portal.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
