@@ -161,7 +161,7 @@ La app se refresca al abrir el panel si los datos tienen más de `refreshMinutes
 - OpenCode: agregado diario por modelo desde su base SQLite.
 - Copilot: el total diario de AI credits se estima por diferencias entre snapshots del acumulado del ciclo. Con **Historial local de modelos Copilot (beta)** activado (desactivado por defecto), el desglose se obtiene de eventos de cierre de Copilot app/CLI y de sesiones OpenCode con `github-copilot`; no es un informe de facturación por modelo ni incluye sesiones que no estén guardadas localmente.
 - OpenCode Go: agregado diario por modelo desde la base SQLite local; las sesiones con otros proveedores se muestran en el historial de Copilot o en su proveedor correspondiente.
-- LiteLLM: el portal de cuenta informa del uso diario real de los últimos 120 días y del agregado por modelo para ese mismo rango. Los datos se incorporan al historial local y se conservan hasta 180 días.
+- LiteLLM: el portal de cuenta informa del uso diario real de los últimos 120 días; el desglose por modelo se consulta para el rango elegido en Historial (7/30/90 días). El historial diario se incorpora al estado local y se conserva hasta 180 días.
 - Se conservan 180 días. La previsión usa el porcentaje consumido, el tiempo transcurrido y la duración de la ventana; la confianza es baja al principio de la ventana y sube con el tiempo.
 
 ## 🔐 Datos y credenciales

@@ -481,6 +481,26 @@ struct HistoryView: View {
             }
             .padding(24)
         }
+        .onAppear {
+            if provider == .liteLLM {
+                model.loadLiteLLMHistoryModels(days: range)
+            }
+        }
+        .onChange(of: provider) { selectedProvider in
+            if selectedProvider == .liteLLM {
+                model.loadLiteLLMHistoryModels(days: range)
+            }
+        }
+        .onChange(of: range) { selectedRange in
+            if provider == .liteLLM {
+                model.loadLiteLLMHistoryModels(days: selectedRange)
+            }
+        }
+        .onChange(of: model.liteLLMSSOStatus) { status in
+            if provider == .liteLLM, status == .signedIn {
+                model.loadLiteLLMHistoryModels(days: range)
+            }
+        }
     }
 
     private func chartCard(_ summary: HistorySummary) -> some View {
@@ -595,7 +615,7 @@ struct HistoryView: View {
 
     private func modelBreakdownCard(_ summary: HistorySummary) -> some View {
         let aggregates = provider == .liteLLM
-            ? (model.snapshots[.liteLLM]?.models ?? summary.models)
+            ? (model.liteLLMHistoryModelRange == range ? model.liteLLMHistoryModels : [])
             : summary.models
         return VStack(alignment: .leading, spacing: 12) {
             Text("Modelos")
@@ -635,12 +655,38 @@ struct HistoryView: View {
                 .padding(.vertical, 4)
             }
 
-            if aggregates.isEmpty {
+            if provider == .liteLLM, model.isLoadingLiteLLMHistoryModels {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Cargando modelos para el rango seleccionado…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            } else if provider == .liteLLM,
+                      !shouldPromptForLiteLLMSSO,
+                      let error = model.liteLLMHistoryModelsError {
+                HStack(spacing: 8) {
+                    Text("No se pudo cargar el desglose: \(error)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("Reintentar") {
+                        model.loadLiteLLMHistoryModels(days: range)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 8)
+            } else if aggregates.isEmpty {
                 Text(provider == .copilot
                      ? (model.copilotModelHistoryEnabled
                         ? "Sin modelos locales registrados en este rango."
                         : "Activa el historial local de modelos Copilot en Ajustes → General.")
-                     : "Sin desglose por modelo.")
+                     : (provider == .liteLLM
+                        ? "Sin modelos registrados en este rango."
+                        : "Sin desglose por modelo."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
@@ -680,7 +726,7 @@ struct HistoryView: View {
     private var modelBreakdownDescription: String {
         switch provider {
         case .liteLLM:
-            return "Gasto y tokens reales según LiteLLM (últimos 120 días)"
+            return "Gasto y tokens reales según LiteLLM (rango seleccionado)"
         case .copilot:
             return model.copilotModelHistoryEnabled
                 ? "Copilot app/CLI y OpenCode; valores locales orientativos, no importe facturado"

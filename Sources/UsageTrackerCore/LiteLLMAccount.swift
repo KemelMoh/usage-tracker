@@ -111,7 +111,7 @@ public final class LiteLLMPlatformClient: @unchecked Sendable {
     }
 
     /// Fetches personal profile, current-month overview and daily/model
-    /// summaries in parallel. Daily history is requested for the last 120 days.
+    /// summaries in parallel for the requested date window (120 days by default).
     public func report(days: Int = 120, now: Date = Date()) async throws -> LiteLLMUsageReport {
         let start = DateUtils.dayKey(DateUtils.daysAgo(max(1, days - 1), from: now))
         let end = DateUtils.dayKey(now)
@@ -153,16 +153,7 @@ public final class LiteLLMPlatformClient: @unchecked Sendable {
             )
         }
 
-        let modelHistory = modelValue
-            .filter { !$0.model.hasPrefix("mcp:") }
-            .map { row in
-                ModelUsage(
-                    model: row.model,
-                    tokens: TokenBreakdown(unknown: row.tokens),
-                    costUSD: row.spend
-                )
-            }
-            .sorted { ($0.costUSD ?? 0) > ($1.costUSD ?? 0) }
+        let modelHistory = Self.modelUsages(from: modelValue)
 
         return LiteLLMUsageReport(
             spend: glanceProvider?.spendMtd ?? spendFromDaily,
@@ -175,6 +166,30 @@ public final class LiteLLMPlatformClient: @unchecked Sendable {
             models: modelHistory,
             dataUpdatedAt: DateUtils.parseISO(freshnessValue?.lastUpdated)
         )
+    }
+
+    /// Fetches only the per-model aggregate for a selected history window.
+    public func models(days: Int = 120, now: Date = Date()) async throws -> [ModelUsage] {
+        let start = DateUtils.dayKey(DateUtils.daysAgo(max(1, days - 1), from: now))
+        let end = DateUtils.dayKey(now)
+        let modelValue: [LiteLLMModelSpend] = try await get(
+            "spend/by-model",
+            query: ["start": start, "end": end, "provider": Self.providerName]
+        )
+        return Self.modelUsages(from: modelValue)
+    }
+
+    private static func modelUsages(from rows: [LiteLLMModelSpend]) -> [ModelUsage] {
+        rows
+            .filter { !$0.model.hasPrefix("mcp:") }
+            .map { row in
+                ModelUsage(
+                    model: row.model,
+                    tokens: TokenBreakdown(unknown: row.tokens),
+                    costUSD: row.spend
+                )
+            }
+            .sorted { ($0.costUSD ?? 0) > ($1.costUSD ?? 0) }
     }
 
     private func get<T: Decodable>(

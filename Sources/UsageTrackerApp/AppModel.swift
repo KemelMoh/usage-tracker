@@ -43,6 +43,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var catalogError: String?
     @Published private(set) var catalogLastAttempt: Date?
     @Published private(set) var liteLLMSSOStatus: LiteLLMSSOStatus = .unknown
+    @Published private(set) var liteLLMHistoryModels: [ModelUsage] = []
+    @Published private(set) var liteLLMHistoryModelRange: Int?
+    @Published private(set) var isLoadingLiteLLMHistoryModels = false
+    @Published private(set) var liteLLMHistoryModelsError: String?
     /// Recomendaciones ya calculadas para el catálogo actual. Se rehacen solo
     /// cuando cambia el catálogo, no en cada pasada de render de la interfaz.
     @Published private(set) var recommendationIndex: RecommendationIndex = .empty
@@ -89,6 +93,8 @@ final class AppModel: ObservableObject {
     private var alertKeys: [String: Date] = [:]
     private var timer: Timer?
     private var saveWorkItem: DispatchWorkItem?
+    private var liteLLMHistoryModelsByRange: [Int: [ModelUsage]] = [:]
+    private var liteLLMHistoryModelsTask: Task<Void, Never>?
     private let liteLLMSession = LiteLLMSession()
 
     init() {
@@ -461,6 +467,61 @@ final class AppModel: ObservableObject {
         await refresh()
     }
 
+    func loadLiteLLMHistoryModels(days: Int, force: Bool = false) {
+        guard [7, 30, 90].contains(days),
+              activeProviders.contains(.liteLLM),
+              liteLLMSSOStatus == .signedIn else {
+            return
+        }
+
+        if !force,
+           liteLLMHistoryModelRange == days,
+           isLoadingLiteLLMHistoryModels {
+            return
+        }
+
+        liteLLMHistoryModelsTask?.cancel()
+        liteLLMHistoryModelRange = days
+        liteLLMHistoryModelsError = nil
+
+        if !force, let cached = liteLLMHistoryModelsByRange[days] {
+            liteLLMHistoryModels = cached
+            isLoadingLiteLLMHistoryModels = false
+            liteLLMHistoryModelsTask = nil
+            return
+        }
+
+        liteLLMHistoryModels = []
+        isLoadingLiteLLMHistoryModels = true
+        let client = LiteLLMPlatformClient(authStore: liteLLMSession)
+        liteLLMHistoryModelsTask = Task { [weak self] in
+            do {
+                let models = try await client.models(days: days)
+                guard let self,
+                      !Task.isCancelled,
+                      self.liteLLMHistoryModelRange == days else { return }
+                self.liteLLMHistoryModelsByRange[days] = models
+                self.liteLLMHistoryModels = models
+            } catch {
+                guard let self,
+                      !Task.isCancelled,
+                      self.liteLLMHistoryModelRange == days else { return }
+                if let platformError = error as? LiteLLMPlatformError,
+                   case .needsLogin = platformError {
+                    self.liteLLMSSOStatus = .needsLogin
+                } else {
+                    self.liteLLMHistoryModelsError = error.localizedDescription
+                }
+            }
+
+            guard let self,
+                  !Task.isCancelled,
+                  self.liteLLMHistoryModelRange == days else { return }
+            self.isLoadingLiteLLMHistoryModels = false
+            self.liteLLMHistoryModelsTask = nil
+        }
+    }
+
     func refreshCatalog() async {
         await refreshCatalogIfNeeded(force: true)
     }
@@ -605,6 +666,10 @@ final class AppModel: ObservableObject {
                     liteLLMHistory = report.daily
                     applyDetectedPlan(.liteLLM, planName: report.tier)
                     fetchedSnapshots.append(liteLLMSnapshot(from: report))
+                    liteLLMHistoryModelsByRange.removeAll()
+                    if let days = liteLLMHistoryModelRange {
+                        loadLiteLLMHistoryModels(days: days, force: true)
+                    }
                 } catch {
                     if let platformError = error as? LiteLLMPlatformError,
                        case .needsLogin = platformError {
