@@ -224,8 +224,9 @@ build.sh                      Compila, empaqueta y firma Usage Tracker.app
 El workflow `.github/workflows/release.yml` se dispara con tags `v*`:
 
 ```bash
-git tag v0.5.0
-git push origin v0.5.0
+VERSION=0.4.1 # sustituye por la versión que vayas a publicar
+git tag -a "v$VERSION" -m "Release v$VERSION"
+git push origin main "v$VERSION"
 ```
 
 Compila, ejecuta los self-tests, genera el DMG y crea la GitHub Release. También se puede lanzar manualmente desde Actions indicando la versión; en ese caso deja el DMG como artifact pero no publica una release.
