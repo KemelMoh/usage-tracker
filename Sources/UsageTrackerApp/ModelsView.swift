@@ -10,6 +10,7 @@ struct ModelsCatalogView: View {
     @State private var providerFilter: ProviderID?
     @State private var collapsedProviders: Set<ProviderID> = []
     @State private var expandedModel: String?
+    @State private var copiedModelID: String?
     @State private var showRecommendedOnly = true
 
     /// Las recomendaciones vienen ya calculadas desde `AppModel`: recorrer y
@@ -345,56 +346,64 @@ struct ModelsCatalogView: View {
         let isExpanded = expandedModel == entry.id
 
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(entry.name)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(entry.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
 
-                Spacer(minLength: 4)
+                    Spacer(minLength: 4)
 
-                if let context = entry.contextWindow {
-                    Text("\(Format.tokens(context)) ctx")
-                        .font(.caption2)
+                    if let context = entry.contextWindow {
+                        Text("\(Format.tokens(context)) ctx")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                    }
+
+                    if let discount = entry.discount {
+                        campaignBadge(discount)
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.tertiary)
-                        .monospacedDigit()
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 }
 
-                if let discount = entry.discount {
-                    campaignBadge(discount)
+                HStack(spacing: 6) {
+                    if let badge = recommendationByModelID[entry.id] {
+                        recommendationBadge(badge, provider: entry.provider)
+                    }
+                    if entry.discount != nil, let listPrice = listPriceLine(entry) {
+                        Text(listPrice)
+                            .strikethrough()
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                    }
+                    Text(priceLine(entry))
+                    Spacer(minLength: 4)
+                    if entry.isFree && entry.discount == nil {
+                        freeTag
+                    }
+                    if entry.reasoning {
+                        tag("razona")
+                    }
+                    if entry.toolCall {
+                        tag("tools")
+                    }
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
-
-            HStack(spacing: 6) {
-                if let badge = recommendationByModelID[entry.id] {
-                    recommendationBadge(badge, provider: entry.provider)
-                }
-                if entry.discount != nil, let listPrice = listPriceLine(entry) {
-                    Text(listPrice)
-                        .strikethrough()
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-                Text(priceLine(entry))
-                Spacer(minLength: 4)
-                if entry.isFree && entry.discount == nil {
-                    freeTag
-                }
-                if entry.reasoning {
-                    tag("razona")
-                }
-                if entry.toolCall {
-                    tag("tools")
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.12)) {
+                    expandedModel = isExpanded ? nil : entry.id
                 }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
 
             if isExpanded {
                 details(entry)
@@ -404,12 +413,6 @@ struct ModelsCatalogView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .opacity(entry.hasPublishedPrice ? 1 : 0.65)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.12)) {
-                expandedModel = isExpanded ? nil : entry.id
-            }
-        }
     }
 
     private func details(_ entry: CatalogModel) -> some View {
@@ -448,9 +451,14 @@ struct ModelsCatalogView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
-                Button("Copiar id") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(entry.modelID, forType: .string)
+                Button(copiedModelID == entry.id ? "Copiado" : "Copiar id") {
+                    guard model.copyToPasteboard(entry.modelID) else { return }
+                    copiedModelID = entry.id
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        if copiedModelID == entry.id {
+                            copiedModelID = nil
+                        }
+                    }
                 }
                 .buttonStyle(.link)
             }

@@ -1053,9 +1053,11 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(StateStore.directoryURL)
     }
 
-    func copyToPasteboard(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+    @discardableResult
+    func copyToPasteboard(_ value: String) -> Bool {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(value, forType: .string)
     }
 
     func clearError() {
