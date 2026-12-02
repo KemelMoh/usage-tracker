@@ -27,3 +27,4 @@ Resources/Endpoints.private.plist
 # Temporary files
 *.swp
 *.tmp
+.agents/

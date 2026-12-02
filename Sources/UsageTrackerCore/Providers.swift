@@ -218,29 +218,26 @@ private struct OpenCodeUsageResponse: Decodable {
     }
 }
 
-/// El listado en vivo de OpenCode Go no requiere autenticación y sirve para
-/// conocer qué modelos están disponibles además de los precios de models.dev.
+/// El listado público de OpenCode Go no requiere autenticación. La misma
+/// respuesta contiene IDs y límites mensuales, así que se reutiliza para ambas
+/// cosas en vez de hacer una segunda petición.
 public struct OpenCodeModelsClient: Sendable {
     public init() {}
 
-    public func fetchIDs() async throws -> [String] {
-        guard let url = URL(string: "https://opencode.ai/zen/go/v1/models") else {
+    public func fetchCatalog() async throws -> OpenCodeGoModelsCatalog {
+        guard let url = URL(string: "https://opencode.ai/inference/go/v1/models") else {
             throw ProviderError.network("URL no válida.")
         }
         let (data, _) = try await HTTPClient.shared.get(url: url, headers: [
             "Accept": "application/json",
             "User-Agent": "UsageTracker/0.2"
         ])
-        let response = try JSONDecoder().decode(OpenCodeModelsResponse.self, from: data)
-        return response.data.map(\.id)
+        return try OpenCodeGoModelsParser.parse(data: data)
     }
-}
 
-private struct OpenCodeModelsResponse: Decodable {
-    let data: [Model]
-
-    struct Model: Decodable {
-        let id: String
+    public func fetchIDs() async throws -> [String] {
+        let catalog = try await fetchCatalog()
+        return catalog.modelIDs
     }
 }
 
@@ -248,6 +245,25 @@ private struct OpenCodeModelsResponse: Decodable {
 
 public struct CopilotClient: Sendable {
     public init() {}
+
+    /// Duración del ciclo mensual que termina en `resetDate`.
+    ///
+    /// Se usa el calendario gregoriano en la zona local en que se interpreta
+    /// `quota_reset_date`, para respetar tanto la longitud del mes como los
+    /// cambios de horario.
+    public static func monthlyWindowDuration(
+        endingAt resetDate: Date,
+        timeZone: TimeZone = .current
+    ) -> TimeInterval? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        guard let previousResetDate = calendar.date(byAdding: .month, value: -1, to: resetDate) else {
+            return nil
+        }
+
+        let duration = resetDate.timeIntervalSince(previousResetDate)
+        return duration > 0 ? duration : nil
+    }
 
     public func fetch(token: String?, fallbackPlan: String = "Business") async -> ProviderSnapshot {
         guard let token, !token.isEmpty else {
@@ -273,6 +289,9 @@ public struct CopilotClient: Sendable {
             let response = try JSONDecoder().decode(CopilotUserResponse.self, from: data)
             let planName = CopilotPlanCatalog.normalizedName(response.copilot_plan)
             let resetDate = DateUtils.parseDay(response.quota_reset_date)
+            let windowDuration = resetDate.flatMap {
+                Self.monthlyWindowDuration(endingAt: $0)
+            }
 
             guard let quota = response.quota_snapshots?["premium_interactions"] else {
                 throw ProviderError.decoding("No se encontró el cupo de AI credits.")
@@ -285,7 +304,7 @@ public struct CopilotClient: Sendable {
                     label: "AI credits",
                     usedPercent: 0,
                     resetsAt: resetDate,
-                    windowDuration: 30 * 86_400,
+                    windowDuration: windowDuration,
                     detail: "Ilimitado",
                     isUnlimited: true,
                     usedValue: 0,
@@ -313,7 +332,7 @@ public struct CopilotClient: Sendable {
                     label: "AI credits",
                     usedPercent: percentUsed,
                     resetsAt: resetDate,
-                    windowDuration: 30 * 86_400,
+                    windowDuration: windowDuration,
                     detail: "\(NumberFormat.decimal(used))/\(NumberFormat.decimal(entitlement))"
                         + " · \(NumberFormat.usd(spentUSD))",
                     usedValue: used,

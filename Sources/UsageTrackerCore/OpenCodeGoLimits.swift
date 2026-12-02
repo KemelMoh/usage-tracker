@@ -1,7 +1,7 @@
 import Foundation
 
-/// OpenCode's published monthly allowance and typical request estimate for a
-/// model under one Go plan. The request count is illustrative, not a hard cap.
+/// A model's monthly USD-equivalent allowance and an optional illustrative
+/// request estimate, when an explicitly chosen source provides one.
 public struct OpenCodeGoAllowance: Codable, Hashable, Sendable {
     public let monthlyLimitUSD: Double?
     public let estimatedRequestsPerMonth: Int?
@@ -21,18 +21,66 @@ public struct OpenCodeGoAllowance: Codable, Hashable, Sendable {
 public struct OpenCodeGoPlanLimits: Codable, Hashable, Sendable {
     public let go: OpenCodeGoAllowance
     public let goPlus: OpenCodeGoAllowance
+    public let goTeams: OpenCodeGoAllowance?
 
-    public init(go: OpenCodeGoAllowance, goPlus: OpenCodeGoAllowance) {
+    public init(
+        go: OpenCodeGoAllowance,
+        goPlus: OpenCodeGoAllowance,
+        goTeams: OpenCodeGoAllowance? = nil
+    ) {
         self.go = go
         self.goPlus = goPlus
+        self.goTeams = goTeams
     }
 }
 
-/// Plan limits refreshed from OpenCode's public Console source, with a bundled
-/// fallback for offline use or upstream source changes. The fallback mirrors
-/// https://opencode.ai/v2/docs/console/go/ (verified 2026-11-04).
+public enum OpenCodeGoLimitsSource: String, Codable, Hashable, Sendable {
+    case publicAPI
+    case bundledFallback
+    case legacyStored
+}
+
+public struct OpenCodeGoLimitsMetadata: Codable, Hashable, Sendable {
+    public static let maximumAge: TimeInterval = 24 * 3_600
+
+    public let source: OpenCodeGoLimitsSource
+    public let asOf: Date?
+    public let refreshError: String?
+
+    public init(source: OpenCodeGoLimitsSource, asOf: Date?, refreshError: String? = nil) {
+        self.source = source
+        self.asOf = asOf
+        self.refreshError = refreshError
+    }
+
+    public func isFresh(at now: Date) -> Bool {
+        guard source == .publicAPI,
+              refreshError == nil,
+              let asOf else {
+            return false
+        }
+        let age = now.timeIntervalSince(asOf)
+        return age >= 0 && age < Self.maximumAge
+    }
+}
+
+public struct OpenCodeGoLimitsResolution: Sendable {
+    public let limits: [String: OpenCodeGoPlanLimits]
+    public let metadata: OpenCodeGoLimitsMetadata
+
+    public init(limits: [String: OpenCodeGoPlanLimits], metadata: OpenCodeGoLimitsMetadata) {
+        self.limits = limits
+        self.metadata = metadata
+    }
+}
+
+/// Plan limits from OpenCode's public models API, with a dated bundled fallback
+/// for offline use. The fallback was last verified against the Console on
+/// 2026-11-04 and must be displayed as backup data, not a current API result.
 public enum OpenCodeGoUsageLimits {
     private typealias Plans = OpenCodeGoPlanLimits
+
+    public static let fallbackAsOf = DateUtils.parseISO("2026-11-04T00:00:00Z")!
 
     private static let unlimited = OpenCodeGoAllowance(
         monthlyLimitUSD: nil,
@@ -157,14 +205,48 @@ public enum OpenCodeGoUsageLimits {
         )
     ]
 
-    public static func merged(
-        with remote: [String: OpenCodeGoPlanLimits]?
+    public static func normalized(
+        _ limits: [String: OpenCodeGoPlanLimits]
     ) -> [String: OpenCodeGoPlanLimits] {
-        var limits = fallback
-        for (modelID, planLimits) in remote ?? [:] {
-            limits[normalizedModelID(modelID)] = planLimits
+        limits.reduce(into: [:]) { result, entry in
+            result[normalizedModelID(entry.key)] = entry.value
         }
-        return limits
+    }
+
+    public static func resolve(
+        remoteLimits: [String: OpenCodeGoPlanLimits]?,
+        refreshError: String?,
+        previousLimits: [String: OpenCodeGoPlanLimits]?,
+        previousMetadata: OpenCodeGoLimitsMetadata?,
+        now: Date = Date()
+    ) -> OpenCodeGoLimitsResolution {
+        if let remoteLimits, !remoteLimits.isEmpty {
+            return OpenCodeGoLimitsResolution(
+                limits: normalized(remoteLimits),
+                metadata: OpenCodeGoLimitsMetadata(source: .publicAPI, asOf: now)
+            )
+        }
+
+        let error = refreshError ?? "La API pública no devolvió límites de OpenCode Go."
+        if let previousLimits, !previousLimits.isEmpty {
+            return OpenCodeGoLimitsResolution(
+                limits: normalized(previousLimits),
+                metadata: OpenCodeGoLimitsMetadata(
+                    source: previousMetadata?.source ?? .legacyStored,
+                    asOf: previousMetadata?.asOf,
+                    refreshError: error
+                )
+            )
+        }
+
+        return OpenCodeGoLimitsResolution(
+            limits: fallback,
+            metadata: OpenCodeGoLimitsMetadata(
+                source: .bundledFallback,
+                asOf: fallbackAsOf,
+                refreshError: error
+            )
+        )
     }
 
     public static func allowance(
@@ -173,7 +255,10 @@ public enum OpenCodeGoUsageLimits {
         limits: [String: OpenCodeGoPlanLimits]? = nil
     ) -> OpenCodeGoAllowance? {
         let key = normalizedModelID(modelID)
-        guard let plans = merged(with: limits)[key] else { return nil }
+        guard let plans = limits?[key] else { return nil }
+        if planName.localizedCaseInsensitiveContains("team") {
+            return plans.goTeams
+        }
         return planName.localizedCaseInsensitiveContains("plus") ? plans.goPlus : plans.go
     }
 
@@ -184,143 +269,94 @@ public enum OpenCodeGoUsageLimits {
     }
 }
 
-public enum OpenCodeGoLimitsClient {
-    private static let endpoint = URL(
-        string: "https://api.github.com/repos/anomalyco/opencode/contents/packages/console/app/src/component/go-models.ts?ref=dev"
-    )!
+public struct OpenCodeGoModelsCatalog: Sendable {
+    public let modelIDs: [String]
+    public let limits: [String: OpenCodeGoPlanLimits]
 
-    public static func fetch() async throws -> [String: OpenCodeGoPlanLimits] {
-        let (data, _) = try await HTTPClient.shared.get(url: endpoint, headers: [
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "UsageTracker/0.1"
-        ])
-        let response = try JSONDecoder().decode(GitHubContentsResponse.self, from: data)
-        guard response.encoding == "base64",
-              let sourceData = Data(
-                base64Encoded: response.content,
-                options: .ignoreUnknownCharacters
-              ),
-              let source = String(data: sourceData, encoding: .utf8) else {
-            throw ProviderError.decoding("No se pudo leer la tabla pública de límites de OpenCode Go.")
-        }
-
-        let limits = try OpenCodeGoLimitsParser.parse(source: source)
-        guard limits.count >= 20 else {
-            throw ProviderError.decoding("La tabla remota de límites de OpenCode Go está incompleta.")
-        }
-        return limits
+    public init(modelIDs: [String], limits: [String: OpenCodeGoPlanLimits]) {
+        self.modelIDs = modelIDs
+        self.limits = limits
     }
 }
 
-public enum OpenCodeGoLimitsParser {
-    private struct RawAllowance {
-        let requestsPerFiveHours: Int?
-        let monthlyLimitUSD: Double?
-        let isUnlimited: Bool
+/// Parses the public models response, using only `go.monthly_usage` for
+/// allowances. The endpoint's `cost` fields are list prices; token prices and
+/// any campaigns continue to come from their existing sources.
+public enum OpenCodeGoModelsParser {
+    public static func parse(data: Data) throws -> OpenCodeGoModelsCatalog {
+        let response: Response
+        do {
+            response = try JSONDecoder().decode(Response.self, from: data)
+        } catch {
+            throw ProviderError.decoding(
+                "No se pudo leer el catálogo público de modelos y límites de OpenCode Go: \(error.localizedDescription)"
+            )
+        }
 
-        var allowance: OpenCodeGoAllowance {
+        var modelIDs: [String] = []
+        var seenIDs: Set<String> = []
+        var limits: [String: OpenCodeGoPlanLimits] = [:]
+
+        func allowance(_ monthlyLimitUSD: Double?) -> OpenCodeGoAllowance {
             OpenCodeGoAllowance(
                 monthlyLimitUSD: monthlyLimitUSD,
-                estimatedRequestsPerMonth: requestsPerFiveHours.map { $0 * 5 },
-                isUnlimited: isUnlimited
-            )
-        }
-    }
-
-    public static func parse(source: String) throws -> [String: OpenCodeGoPlanLimits] {
-        guard let goArray = section(
-            in: source,
-            after: "export const goModels: GoModel[] = [",
-            before: "].sort"
-        ),
-        let plusLimits = section(
-            in: source,
-            after: "const plusLimits: Record<string, [number, number]> = {",
-            before: "}"
-        ) else {
-            throw ProviderError.decoding("Formato de límites de OpenCode Go no reconocido.")
-        }
-
-        var goByModelID: [String: RawAllowance] = [:]
-        for object in captures(#"\{([^{}]*)\}"#, in: goArray) {
-            guard let id = capture(#"\bid:\s*"([^"]+)""#, in: object),
-                  let requests = capture(#"\brequests:\s*(Infinity|\d+)"#, in: object),
-                  let allowance = capture(#"\ballowance:\s*(Infinity|\d+)"#, in: object) else {
-                continue
-            }
-            goByModelID[OpenCodeGoUsageLimits.normalizedModelID(id)] = rawAllowance(
-                requests: requests,
-                allowance: allowance
+                estimatedRequestsPerMonth: nil
             )
         }
 
-        var plusByModelID: [String: RawAllowance] = [:]
-        let plusPattern = #"(?m)^\s*"?([A-Za-z0-9._-]+)"?\s*:\s*\[\s*(Infinity|\d+)\s*,\s*(Infinity|\d+)\s*\]"#
-        for match in captureGroups(plusPattern, in: plusLimits) {
-            guard match.count == 4 else { continue }
-            plusByModelID[OpenCodeGoUsageLimits.normalizedModelID(match[1])] = rawAllowance(
-                requests: match[2],
-                allowance: match[3]
+        for model in response.data {
+            let modelID = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !modelID.isEmpty, seenIDs.insert(modelID).inserted else { continue }
+
+            modelIDs.append(modelID)
+            let monthlyUsage = model.go?.monthlyUsage
+            limits[OpenCodeGoUsageLimits.normalizedModelID(modelID)] = OpenCodeGoPlanLimits(
+                go: allowance(monthlyUsage?.go),
+                goPlus: allowance(monthlyUsage?.goPlus),
+                goTeams: monthlyUsage?.goTeams.map(allowance)
             )
         }
 
-        var limits: [String: OpenCodeGoPlanLimits] = [:]
-        for (modelID, go) in goByModelID {
-            guard let plus = plusByModelID[modelID] else { continue }
-            limits[modelID] = OpenCodeGoPlanLimits(
-                go: go.allowance,
-                goPlus: plus.allowance
-            )
+        guard !modelIDs.isEmpty else {
+            throw ProviderError.decoding("El catálogo público de OpenCode Go está vacío.")
+        }
+        guard limits.values.contains(where: { planLimits in
+            planLimits.go.monthlyLimitUSD != nil
+                || planLimits.goPlus.monthlyLimitUSD != nil
+                || planLimits.goTeams?.monthlyLimitUSD != nil
+        }) else {
+            throw ProviderError.decoding("No se encontraron límites mensuales en la respuesta de OpenCode Go.")
         }
 
-        guard !limits.isEmpty else {
-            throw ProviderError.decoding("La tabla de límites de OpenCode Go está vacía.")
-        }
-        return limits
+        return OpenCodeGoModelsCatalog(modelIDs: modelIDs, limits: limits)
     }
 
-    private static func rawAllowance(requests: String, allowance: String) -> RawAllowance {
-        let isUnlimited = requests == "Infinity" || allowance == "Infinity"
-        return RawAllowance(
-            requestsPerFiveHours: isUnlimited ? nil : Int(requests),
-            monthlyLimitUSD: isUnlimited ? nil : Double(allowance),
-            isUnlimited: isUnlimited
-        )
+    private struct Response: Decodable {
+        let data: [Model]
     }
 
-    private static func section(in source: String, after start: String, before end: String) -> String? {
-        guard let startRange = source.range(of: start),
-              let endRange = source.range(of: end, range: startRange.upperBound..<source.endIndex) else {
-            return nil
-        }
-        return String(source[startRange.upperBound..<endRange.lowerBound])
+    private struct Model: Decodable {
+        let id: String
+        let go: Go?
     }
 
-    private static func capture(_ pattern: String, in source: String) -> String? {
-        captureGroups(pattern, in: source).first?.dropFirst().first
-    }
+    private struct Go: Decodable {
+        let monthlyUsage: MonthlyUsage?
 
-    private static func captures(_ pattern: String, in source: String) -> [String] {
-        captureGroups(pattern, in: source).compactMap { $0.dropFirst().first }
-    }
-
-    private static func captureGroups(_ pattern: String, in source: String) -> [[String]] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let fullRange = NSRange(source.startIndex..<source.endIndex, in: source)
-        return regex.matches(in: source, range: fullRange).map { match in
-            (0..<match.numberOfRanges).map { index in
-                let range = match.range(at: index)
-                guard range.location != NSNotFound,
-                      let swiftRange = Range(range, in: source) else {
-                    return ""
-                }
-                return String(source[swiftRange])
-            }
+        enum CodingKeys: String, CodingKey {
+            case monthlyUsage = "monthly_usage"
         }
     }
-}
 
-private struct GitHubContentsResponse: Decodable {
-    let content: String
-    let encoding: String
+    private struct MonthlyUsage: Decodable {
+        let go: Double?
+        let goPlus: Double?
+        let goTeams: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case go
+            case goPlus = "go-plus"
+            case goTeams = "go-teams"
+        }
+    }
 }

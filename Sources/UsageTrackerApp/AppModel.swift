@@ -136,9 +136,11 @@ final class AppModel: ObservableObject {
                 fetchedAt: catalog.fetchedAt,
                 models: ModelCatalogService.sorted(catalog.models),
                 sourceVersion: catalog.sourceVersion,
-                openCodeGoLimits: catalog.openCodeGoLimits
+                openCodeGoLimits: catalog.openCodeGoLimits,
+                openCodeGoLimitsMetadata: catalog.openCodeGoLimitsMetadata
             )
         }
+        self.catalogError = self.modelCatalog?.openCodeGoLimitsMetadata?.refreshError
         self.recommendationIndex = modelRecommendationsEnabled
             ? RecommendationIndex.build(
                 from: catalogModels,
@@ -225,6 +227,34 @@ final class AppModel: ObservableObject {
         return clock.now.timeIntervalSince(fetchedAt) > 24 * 3_600
     }
 
+    var openCodeGoLimitsStatusText: String? {
+        guard modelCatalog?.openCodeGoLimits != nil else { return nil }
+        guard let metadata = modelCatalog?.openCodeGoLimitsMetadata else {
+            return "Límites Go guardados sin fuente ni fecha de verificación; se intentará actualizar."
+        }
+
+        let now = Date()
+        let age = metadata.asOf.map { Format.relative($0, now: now) } ?? "antigüedad desconocida"
+        let status: String
+        switch metadata.source {
+        case .publicAPI:
+            if metadata.isFresh(at: now) {
+                status = "Límites Go confirmados por la API pública (\(age))."
+            } else {
+                status = "Últimos límites Go confirmados por la API pública: \(age); pueden estar obsoletos."
+            }
+        case .bundledFallback:
+            status = "Respaldo de límites Go verificado \(age); puede estar desactualizado."
+        case .legacyStored:
+            status = "Límites Go guardados con \(age); no se pudo confirmar su vigencia."
+        }
+
+        if metadata.refreshError != nil {
+            return status + " La última actualización de límites falló."
+        }
+        return status
+    }
+
     private var catalogNeedsMetadata: Bool {
         guard let models = modelCatalog?.models, !models.isEmpty else { return false }
         return models.allSatisfy { $0.releaseDate == nil && $0.lastUpdated == nil }
@@ -237,6 +267,15 @@ final class AppModel: ObservableObject {
 
     private var catalogNeedsEnrichment: Bool {
         modelCatalog?.sourceVersion != ModelCatalog.currentSourceVersion
+    }
+
+    private var catalogNeedsOpenCodeGoLimits: Bool {
+        guard let limits = modelCatalog?.openCodeGoLimits,
+              !limits.isEmpty,
+              let metadata = modelCatalog?.openCodeGoLimitsMetadata else {
+            return true
+        }
+        return !metadata.isFresh(at: Date())
     }
 
     var catalogModels: [CatalogModel] {
@@ -362,7 +401,7 @@ final class AppModel: ObservableObject {
 
     var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "0.3.2"
+            ?? "0.4.2"
     }
 
     func checkForUpdatesIfNeeded() async {
@@ -559,10 +598,11 @@ final class AppModel: ObservableObject {
 
         if !force {
             if let fetchedAt = modelCatalog?.fetchedAt,
-               Date().timeIntervalSince(fetchedAt) < 24 * 3_600,
-               !catalogNeedsMetadata,
-               !catalogNeedsLiteLLMModels,
-               !catalogNeedsEnrichment {
+                Date().timeIntervalSince(fetchedAt) < 24 * 3_600,
+                !catalogNeedsMetadata,
+                !catalogNeedsLiteLLMModels,
+                !catalogNeedsEnrichment,
+                !catalogNeedsOpenCodeGoLimits {
                 return
             }
             // Evita reintentar en cada refresco si el catálogo acaba de fallar.
@@ -578,13 +618,13 @@ final class AppModel: ObservableObject {
 
         do {
             let catalog = try await ModelCatalogService.fetch(
-                previousOpenCodeGoLimits: modelCatalog?.openCodeGoLimits
+                previousCatalog: modelCatalog
             )
             guard !catalog.models.isEmpty else {
                 throw ProviderError.decoding("El catálogo de modelos está vacío.")
             }
             modelCatalog = catalog
-            catalogError = nil
+            catalogError = catalog.openCodeGoLimitsMetadata?.refreshError
             rebuildRecommendationIndex()
             persist()
         } catch {

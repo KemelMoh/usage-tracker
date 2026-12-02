@@ -79,7 +79,7 @@ public struct ModelRecommendation: Identifiable, Hashable, Sendable {
     public let badge: WorkloadBadge
     /// Published OpenCode Go allowance for the selected plan, in USD-equivalent.
     public let monthlyLimitUSD: Double?
-    /// Official typical-use estimate; actual monthly requests vary by workload.
+    /// Optional illustrative estimate; it is not a guaranteed request quota.
     public let estimatedRequestsPerMonth: Int?
 
     public var id: String { "\(model.id)#\(badge.rawValue)" }
@@ -238,8 +238,8 @@ public enum ModelRecommender {
                 }
             }
         }
-        let monthlyUsageScores = provider == .opencodeGo
-            ? Self.monthlyUsageScores(for: eligible, allowances: allowanceByModelID)
+        let monthlyAllowanceScores = provider == .opencodeGo
+            ? Self.monthlyAllowanceScores(for: eligible, allowances: allowanceByModelID)
             : [:]
 
         var candidates = eligible.map { model in
@@ -249,8 +249,8 @@ public enum ModelRecommender {
                 cost: cost(for: model),
                 contextScore: contextScore(for: model),
                 recencyScore: recencyScore(for: model, now: now),
-                monthlyUsageScore: provider == .opencodeGo
-                    ? (monthlyUsageScores[model.id] ?? 0.5)
+                monthlyAllowanceScore: provider == .opencodeGo
+                    ? (monthlyAllowanceScores[model.id] ?? 0.5)
                     : nil,
                 monthlyLimitUSD: allowance?.monthlyLimitUSD,
                 estimatedRequestsPerMonth: allowance?.estimatedRequestsPerMonth
@@ -324,7 +324,7 @@ public enum ModelRecommender {
         let cost: Double
         let contextScore: Double
         let recencyScore: Double
-        let monthlyUsageScore: Double?
+        let monthlyAllowanceScore: Double?
         let monthlyLimitUSD: Double?
         let estimatedRequestsPerMonth: Int?
 
@@ -333,25 +333,28 @@ public enum ModelRecommender {
             0.65 * contextScore + 0.35 * recencyScore
         }
 
-        /// OpenCode Go recommendations balance capability with usable monthly
-        /// capacity. The official request estimate already reflects each
-        /// model's monthly allowance and typical per-request token costs.
+        /// OpenCode Go recommendations combine capability with the plan's
+        /// relative monthly USD-equivalent allowance. This does not estimate
+        /// request counts or use the live 5-hour/weekly/monthly consumption.
         var rankingScore: Double {
-            guard let monthlyUsageScore else { return capabilityScore }
-            return 0.60 * capabilityScore + 0.40 * monthlyUsageScore
+            guard let monthlyAllowanceScore else { return capabilityScore }
+            return 0.60 * capabilityScore + 0.40 * monthlyAllowanceScore
         }
     }
 
-    private static func monthlyUsageScores(
+    /// Higher published monthly allowances are a relative capacity signal.
+    /// Log normalization keeps large dollar differences from dominating all
+    /// capability and recency considerations; missing limits stay neutral.
+    private static func monthlyAllowanceScores(
         for models: [CatalogModel],
         allowances: [String: OpenCodeGoAllowance]
     ) -> [String: Double] {
         let values = models.compactMap { model -> (String, Double)? in
-            guard let requests = allowances[model.id]?.estimatedRequestsPerMonth,
-                  requests > 0 else {
+            guard let monthlyLimitUSD = allowances[model.id]?.monthlyLimitUSD,
+                  monthlyLimitUSD > 0 else {
                 return nil
             }
-            return (model.id, log10(Double(requests)))
+            return (model.id, log10(monthlyLimitUSD))
         }
         guard let minimum = values.map(\.1).min(),
               let maximum = values.map(\.1).max() else {

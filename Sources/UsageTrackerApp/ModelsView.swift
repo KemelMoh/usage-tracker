@@ -452,10 +452,14 @@ struct ModelsCatalogView: View {
                             "Límite mensual · \(planName)",
                             "$\(String(format: "%.0f", limit)) USD equivalentes"
                         )
+                    } else {
+                        detailLine("Límite mensual · \(planName)", "No disponible")
                     }
                     if let requests = allowance.estimatedRequestsPerMonth {
-                        detailLine("Solicitudes estimadas/mes", requests.formatted())
+                        detailLine("Solicitudes/mes (estimación)", requests.formatted())
                     }
+                } else {
+                    detailLine("Límite mensual · \(planName)", "No disponible")
                 }
             }
             if !entry.hasPublishedPrice {
@@ -559,12 +563,15 @@ struct ModelsCatalogView: View {
         let badge = recommendation.badge
         let provider = recommendation.model.provider
         let cap = WorkloadPriceCaps.cap(badge, for: provider)
-        let monthlyDetails: String
+        var monthlyDetails: String
         if provider == .opencodeGo, let limit = recommendation.monthlyLimitUSD {
             let planName = model.subscription(for: .opencodeGo).planName
             let requests = recommendation.estimatedRequestsPerMonth
-                .map { "; aprox. \($0.formatted()) solicitudes/mes" } ?? ""
+                .map { "; aprox. \($0.formatted()) solicitudes/mes (estimación no garantizada)" } ?? ""
             monthlyDetails = " Plan \(planName): límite mensual $\(String(format: "%.0f", limit)) USD equivalentes\(requests)."
+            if let status = model.openCodeGoLimitsStatusText {
+                monthlyDetails += " \(status)"
+            }
         } else {
             monthlyDetails = ""
         }
@@ -631,10 +638,16 @@ struct ModelsCatalogView: View {
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("OpenCode Go: límites y solicitudes mensuales estimados por modelo y plan, según la tabla oficial; el uso real varía.")
+            Text("OpenCode Go: el recomendador considera el límite mensual equivalente del catálogo como señal relativa, no como estimación de solicitudes. Las solicitudes/mes son estimaciones, no una cuota garantizada; el consumo real de las ventanas de 5 horas, semanal y mensual procede de la API de uso.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let status = model.openCodeGoLimitsStatusText {
+                Text(status)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text("Gratis = 0 USD por millón de tokens. models.dev no publica políticas de datos; no se puede indicar qué modelos entrenan con tus datos.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)

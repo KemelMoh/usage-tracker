@@ -944,7 +944,8 @@ checkClose(
 
 let deepSeekGoAllowance = OpenCodeGoUsageLimits.allowance(
     for: "deepseek-v4.1-flash",
-    planName: "Go"
+    planName: "Go",
+    limits: OpenCodeGoUsageLimits.fallback
 )
 checkClose(
     deepSeekGoAllowance?.monthlyLimitUSD ?? 0,
@@ -958,7 +959,8 @@ checkEqual(
 )
 let deepSeekGoPlusAllowance = OpenCodeGoUsageLimits.allowance(
     for: "deepseek-v4.1-flash",
-    planName: "Go Plus"
+    planName: "Go Plus",
+    limits: OpenCodeGoUsageLimits.fallback
 )
 checkClose(
     deepSeekGoPlusAllowance?.monthlyLimitUSD ?? 0,
@@ -966,47 +968,205 @@ checkClose(
     "DeepSeek Flash tiene $200 de límite mensual en Go Plus"
 )
 
-let goLimitsSourceFixture = """
-export const goModels: GoModel[] = [
-  { id: "glm-5.3-flash", requests: 100, allowance: 60 },
-  { id: "deepseek-flash", requests: 200, allowance: 88 },
-].sort((a, b) => a.requests - b.requests)
-
-const plusLimits: Record<string, [number, number]> = {
-  "glm-5.3-flash": [300, 180],
-  "deepseek-flash": [1000, 188],
+let goModelsFixture = """
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "glm-5.3",
+      "cost": { "text": { "input": { "price": 1.4 }, "output": { "price": 4.4 } } },
+      "go": { "monthly_usage": { "go": 200, "go-plus": 400, "go-teams": 205 } }
+    },
+    {
+      "id": "deepseek-flash",
+      "go": { "monthly_usage": { "go": 100, "go-plus": 200, "go-teams": 105 } }
+    },
+    {
+      "id": "glm-5.3-flash",
+      "go": { "monthly_usage": { "go": 60, "go-plus": 180, "go-teams": 65 } }
+    },
+    {
+      "id": "beam-contributor",
+      "cost": { "text": { "input": { "price": 0 }, "output": { "price": 0 } } },
+      "go": { "monthly_usage": null }
+    }
+  ]
 }
 """
-if let parsedGoLimits = try? OpenCodeGoLimitsParser.parse(source: goLimitsSourceFixture),
-   let parsedDeepSeekLimits = parsedGoLimits["deepseek-v4.1-flash"] {
-    checkClose(
-        parsedDeepSeekLimits.go.monthlyLimitUSD ?? 0,
-        88,
-        "el parser remoto obtiene el allowance Go"
-    )
-    checkEqual(
-        parsedDeepSeekLimits.go.estimatedRequestsPerMonth,
-        1_000,
-        "el parser estima requests mensuales desde la ventana de 5 horas"
-    )
-    checkClose(
-        parsedDeepSeekLimits.goPlus.monthlyLimitUSD ?? 0,
-        188,
-        "el parser remoto obtiene el allowance Go Plus"
-    )
-    let mergedGoLimits = OpenCodeGoUsageLimits.merged(with: parsedGoLimits)
-    checkClose(
-        mergedGoLimits["deepseek-v4.1-flash"]?.go.monthlyLimitUSD ?? 0,
-        88,
-        "los límites remotos sustituyen el valor local cuando se descargan"
-    )
-} else {
-    check(false, "el parser remoto reconoce las tablas de límites de OpenCode Go")
+let parsedGoCatalog: OpenCodeGoModelsCatalog?
+do {
+    parsedGoCatalog = try OpenCodeGoModelsParser.parse(data: Data(goModelsFixture.utf8))
+} catch {
+    parsedGoCatalog = nil
+    check(false, "el parser reconoce la respuesta pública de modelos de OpenCode Go: \(error)")
 }
 
+if let parsedGoCatalog,
+   let parsedGLMLimits = parsedGoCatalog.limits["glm-5.3"],
+   let parsedDeepSeekLimits = parsedGoCatalog.limits["deepseek-v4.1-flash"] {
+    check(parsedGoCatalog.modelIDs.contains("glm-5.3"), "el endpoint proporciona IDs y límites en la misma respuesta")
+    checkClose(parsedGLMLimits.go.monthlyLimitUSD ?? 0, 200, "GLM-5.3 tiene $200 de límite mensual en Go")
+    checkClose(parsedGLMLimits.goPlus.monthlyLimitUSD ?? 0, 400, "GLM-5.3 tiene $400 de límite mensual en Go Plus")
+    checkClose(parsedGLMLimits.goTeams?.monthlyLimitUSD ?? 0, 205, "GLM-5.3 conserva el límite de Go Teams")
+    checkEqual(parsedGLMLimits.go.estimatedRequestsPerMonth, nil, "la API de modelos no inventa estimaciones de solicitudes")
+    checkClose(parsedDeepSeekLimits.go.monthlyLimitUSD ?? 0, 100, "el parser lee monthly_usage.go")
+    checkClose(parsedDeepSeekLimits.goPlus.monthlyLimitUSD ?? 0, 200, "el parser lee monthly_usage.go-plus")
+    checkClose(parsedDeepSeekLimits.goTeams?.monthlyLimitUSD ?? 0, 105, "el parser lee monthly_usage.go-teams")
+
+    let noLimitAllowance = OpenCodeGoUsageLimits.allowance(
+        for: "beam-contributor",
+        planName: "Go",
+        limits: parsedGoCatalog.limits
+    )
+    checkEqual(noLimitAllowance?.monthlyLimitUSD, nil, "monthly_usage nulo no inventa un límite mensual")
+    checkEqual(noLimitAllowance?.estimatedRequestsPerMonth, nil, "monthly_usage nulo no inventa solicitudes estimadas")
+    checkEqual(noLimitAllowance?.isUnlimited, false, "monthly_usage nulo no se presenta como ilimitado")
+    checkEqual(
+        OpenCodeGoUsageLimits.allowance(for: "unknown-model", planName: "Go", limits: parsedGoCatalog.limits),
+        nil,
+        "un modelo sin datos del endpoint no recibe el límite del respaldo por defecto"
+    )
+} else {
+    check(false, "el parser conserva GLM-5.3 y los límites por plan")
+}
+
+check(
+    (try? OpenCodeGoModelsParser.parse(data: Data("{\"object\":\"list\",\"data\":[]}".utf8))) == nil,
+    "una respuesta vacía de límites se trata como fallo de la fuente"
+)
+check(
+    (try? OpenCodeGoModelsParser.parse(
+        data: Data("{\"object\":\"list\",\"data\":[{\"id\":\"only-null\",\"go\":{\"monthly_usage\":null}}]}".utf8)
+    )) == nil,
+    "un cambio que quite todos los límites mensuales se trata como fallo de la fuente"
+)
+
+let goLimitsTestNow = DateUtils.parseISO("2026-12-02T12:00:00Z")!
+let fallbackMetadata = OpenCodeGoLimitsMetadata(
+    source: .bundledFallback,
+    asOf: OpenCodeGoUsageLimits.fallbackAsOf
+)
+check(
+    !fallbackMetadata.isFresh(at: goLimitsTestNow),
+    "el respaldo de noviembre se marca como antiguo en diciembre"
+)
+
+let glmModelForCatalog = recommendationModel(
+    id: "glm-5.3",
+    input: 1.4,
+    output: 4.4,
+    context: 1_000_000,
+    releaseDate: "2026-10-25"
+)
+let oldGoCatalog = ModelCatalog(
+    fetchedAt: OpenCodeGoUsageLimits.fallbackAsOf,
+    models: [glmModelForCatalog],
+    sourceVersion: 3,
+    openCodeGoLimits: OpenCodeGoUsageLimits.fallback,
+    openCodeGoLimitsMetadata: fallbackMetadata
+)
+checkClose(
+    oldGoCatalog.openCodeGoLimits?["glm-5.3"]?.go.monthlyLimitUSD ?? 0,
+    15,
+    "el fixture persistido representa el antiguo límite de GLM-5.3"
+)
+do {
+    let encoded = try JSONEncoder().encode(oldGoCatalog)
+    if var legacyObject = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] {
+        legacyObject.removeValue(forKey: "openCodeGoLimitsMetadata")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyObject)
+        let decodedLegacyCatalog = try JSONDecoder().decode(ModelCatalog.self, from: legacyData)
+        checkEqual(decodedLegacyCatalog.openCodeGoLimitsMetadata, nil, "catálogos persistidos antiguos se decodifican sin metadata nueva")
+        checkClose(
+            decodedLegacyCatalog.openCodeGoLimits?["glm-5.3"]?.go.monthlyLimitUSD ?? 0,
+            15,
+            "la carga antigua conserva los límites hasta resolver la actualización"
+        )
+    } else {
+        check(false, "el catálogo persistido se codifica como un objeto JSON")
+    }
+} catch {
+    check(false, "compatibilidad de catálogos OpenCode Go persistidos antiguos: \(error)")
+}
+
+if let parsedGoCatalog {
+    let successfulRefresh = OpenCodeGoUsageLimits.resolve(
+        remoteLimits: parsedGoCatalog.limits,
+        refreshError: nil,
+        previousLimits: oldGoCatalog.openCodeGoLimits,
+        previousMetadata: oldGoCatalog.openCodeGoLimitsMetadata,
+        now: goLimitsTestNow
+    )
+    let refreshedGoCatalog = ModelCatalogService.makeCatalog(
+        devModels: [glmModelForCatalog],
+        openCodeLiveIDs: parsedGoCatalog.modelIDs,
+        openCodeGoLimits: successfulRefresh.limits,
+        openCodeGoLimitsMetadata: successfulRefresh.metadata
+    )
+
+    do {
+        let persistedData = try JSONEncoder().encode(refreshedGoCatalog)
+        let persistedCatalog = try JSONDecoder().decode(ModelCatalog.self, from: persistedData)
+        let persistedGLM = persistedCatalog.openCodeGoLimits?["glm-5.3"]
+        checkClose(persistedGLM?.go.monthlyLimitUSD ?? 0, 200, "el catálogo persistido sustituye $15 por $200 en Go")
+        checkClose(persistedGLM?.goPlus.monthlyLimitUSD ?? 0, 400, "el catálogo persistido guarda $400 en Go Plus")
+        checkEqual(persistedGLM?.go.estimatedRequestsPerMonth, nil, "la actualización elimina la estimación antigua")
+        checkEqual(persistedCatalog.openCodeGoLimits?["glm-5.2"], nil, "la actualización no conserva claves ausentes del API")
+        checkEqual(persistedCatalog.openCodeGoLimitsMetadata?.source, .publicAPI, "el catálogo persistido marca la fuente oficial")
+        check(persistedCatalog.openCodeGoLimitsMetadata?.isFresh(at: goLimitsTestNow) == true, "los límites recién descargados se marcan actuales")
+        checkEqual(persistedCatalog.sourceVersion, ModelCatalog.currentSourceVersion, "la actualización migra la versión del catálogo")
+
+        let persistedGLMModel = persistedCatalog.models.first { $0.modelID == "glm-5.3" }
+        checkClose(persistedGLMModel?.inputPerMillion ?? 0, 1.4, "el precio de lista de entrada no recibe una promoción inventada")
+        checkClose(persistedGLMModel?.outputPerMillion ?? 0, 4.4, "el precio de lista de salida no recibe una promoción inventada")
+        checkEqual(persistedGLMModel?.discount, nil, "la respuesta de límites no aplica el descuento web del 60%")
+
+        let updatedRecommendations = RecommendationIndex.build(
+            from: persistedCatalog.models,
+            now: recommendationNow,
+            opencodeGoPlanName: "Go",
+            opencodeGoLimits: persistedCatalog.openCodeGoLimits
+        )
+        let updatedGLMRecommendation = updatedRecommendations.recommendationByModelID["opencode-go/glm-5.3"]
+        checkClose(updatedGLMRecommendation?.monthlyLimitUSD ?? 0, 200, "las recomendaciones se reconstruyen con el límite actual de $200")
+        checkEqual(updatedGLMRecommendation?.estimatedRequestsPerMonth, nil, "la recomendación no mantiene solicitudes obsoletas")
+    } catch {
+        check(false, "persistencia del catálogo actualizado de OpenCode Go: \(error)")
+    }
+}
+
+let failedGoRefresh = OpenCodeGoUsageLimits.resolve(
+    remoteLimits: nil,
+    refreshError: "HTTP 404",
+    previousLimits: oldGoCatalog.openCodeGoLimits,
+    previousMetadata: oldGoCatalog.openCodeGoLimitsMetadata,
+    now: goLimitsTestNow
+)
+checkClose(
+    failedGoRefresh.limits["glm-5.3"]?.go.monthlyLimitUSD ?? 0,
+    15,
+    "un fallo de la fuente conserva el respaldo anterior en vez de borrar el catálogo"
+)
+checkEqual(failedGoRefresh.metadata.source, .bundledFallback, "un fallo identifica el dato conservado como respaldo")
+checkEqual(failedGoRefresh.metadata.asOf, OpenCodeGoUsageLimits.fallbackAsOf, "el fallo conserva la fecha real del respaldo")
+checkEqual(failedGoRefresh.metadata.refreshError, "HTTP 404", "el fallo de la fuente queda registrado explícitamente")
+check(
+    !failedGoRefresh.metadata.isFresh(at: goLimitsTestNow),
+    "un respaldo antiguo con fallo no se presenta como dato actualizado"
+)
+let failedLegacyRefresh = OpenCodeGoUsageLimits.resolve(
+    remoteLimits: nil,
+    refreshError: "sin conexión",
+    previousLimits: oldGoCatalog.openCodeGoLimits,
+    previousMetadata: nil,
+    now: goLimitsTestNow
+)
+checkEqual(failedLegacyRefresh.metadata.source, .legacyStored, "un catálogo anterior a la metadata se marca como heredado")
+checkEqual(failedLegacyRefresh.metadata.asOf, nil, "no se inventa fecha para datos heredados")
+
 // Aunque DeepSeek Flash cuesta algo más por salida que GLM Flash, su mayor
-// allowance eleva mucho la estimación de uso mensual y debe influir en la
-// recomendación cuando ambos compiten por la misma banda de precio.
+// límite mensual USD-equivalente debe influir en el ranking aun cuando la API
+// no publique una estimación de solicitudes.
 let quotaAwareModels = [
     recommendationModel(
         id: "glm-5.3-flash",
@@ -1027,24 +1187,31 @@ let quotaAwareGoRecommendations = ModelRecommender.recommendations(
     for: .opencodeGo,
     from: quotaAwareModels,
     now: recommendationNow,
-    planName: "Go"
+    planName: "Go",
+    openCodeGoLimits: parsedGoCatalog?.limits
 )
 let quotaAwareLightRecommendation = quotaAwareGoRecommendations.first { $0.badge == .light }
 checkEqual(
     quotaAwareLightRecommendation?.model.modelID,
     "deepseek-v4.1-flash",
-    "la capacidad mensual puede compensar un coste por request ligeramente mayor"
+    "el límite mensual publicado puede compensar un coste por request ligeramente mayor"
+)
+checkClose(
+    quotaAwareLightRecommendation?.monthlyLimitUSD ?? 0,
+    100,
+    "la recomendación Go usa el límite mensual del API"
 )
 checkEqual(
     quotaAwareLightRecommendation?.estimatedRequestsPerMonth,
-    216_670,
-    "la recomendación expone la estimación mensual del plan"
+    nil,
+    "el ranking no necesita inventar solicitudes mensuales"
 )
 let quotaAwareGoPlusRecommendations = ModelRecommender.recommendations(
     for: .opencodeGo,
     from: quotaAwareModels,
     now: recommendationNow,
-    planName: "Go Plus"
+    planName: "Go Plus",
+    openCodeGoLimits: parsedGoCatalog?.limits
 )
 let quotaAwareGoPlusLight = quotaAwareGoPlusRecommendations.first { $0.badge == .light }
 checkClose(
@@ -1054,8 +1221,8 @@ checkClose(
 )
 checkEqual(
     quotaAwareGoPlusLight?.estimatedRequestsPerMonth,
-    433_330,
-    "la recomendación usa las solicitudes estimadas de Go Plus"
+    nil,
+    "la recomendación no inventa solicitudes estimadas para Go Plus"
 )
 
 checkClose(
@@ -1232,6 +1399,111 @@ check(!index.providersBelowMinimum.contains(.opencodeGo), "un proveedor con 3 mo
 section("AI credits de Copilot")
 
 checkClose(PricingCatalog.copilotCreditUSD, 0.01, "un AI credit vale 0,01 USD")
+
+func copilotTestDate(
+    in calendar: Calendar,
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int = 0
+) -> Date {
+    calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour))!
+}
+
+let utcTimeZone = TimeZone(secondsFromGMT: 0)!
+var utcCalendar = Calendar(identifier: .gregorian)
+utcCalendar.timeZone = utcTimeZone
+
+let februaryReset = copilotTestDate(in: utcCalendar, year: 2025, month: 2, day: 1)
+let januaryToFebruaryDuration = CopilotClient.monthlyWindowDuration(
+    endingAt: februaryReset,
+    timeZone: utcTimeZone
+) ?? 0
+checkClose(januaryToFebruaryDuration, 31 * 86_400, "el ciclo de enero a febrero dura 31 días")
+
+let commonYearMarchReset = copilotTestDate(in: utcCalendar, year: 2025, month: 3, day: 1)
+let leapYearMarchReset = copilotTestDate(in: utcCalendar, year: 2024, month: 3, day: 1)
+checkClose(
+    CopilotClient.monthlyWindowDuration(endingAt: commonYearMarchReset, timeZone: utcTimeZone) ?? 0,
+    28 * 86_400,
+    "el ciclo de febrero dura 28 días en un año común"
+)
+checkClose(
+    CopilotClient.monthlyWindowDuration(endingAt: leapYearMarchReset, timeZone: utcTimeZone) ?? 0,
+    29 * 86_400,
+    "el ciclo de febrero dura 29 días en un año bisiesto"
+)
+
+let marchEndReset = copilotTestDate(in: utcCalendar, year: 2025, month: 3, day: 31)
+checkClose(
+    CopilotClient.monthlyWindowDuration(endingAt: marchEndReset, timeZone: utcTimeZone) ?? 0,
+    31 * 86_400,
+    "el ciclo mensual con reinicio el día 31 contempla febrero"
+)
+
+let copilotNow = copilotTestDate(in: utcCalendar, year: 2025, month: 1, day: 1, hour: 21)
+checkClose(
+    februaryReset.timeIntervalSince(copilotNow),
+    30 * 86_400 + 3 * 3_600,
+    "el reinicio controlado ocurre en 30 días y 3 horas"
+)
+let copilotCycleElapsed = januaryToFebruaryDuration - februaryReset.timeIntervalSince(copilotNow)
+checkClose(copilotCycleElapsed, 21 * 3_600, "el ciclo Copilot ya lleva 21 horas transcurridas")
+let copilotForecastWindow = QuotaWindow(
+    id: "credits",
+    label: "AI credits",
+    usedPercent: 10,
+    resetsAt: februaryReset,
+    windowDuration: januaryToFebruaryDuration
+)
+if let forecast = ForecastCalculator.forecast(window: copilotForecastWindow, now: copilotNow) {
+    checkClose(
+        forecast.projectedPercent,
+        10 / (copilotCycleElapsed / januaryToFebruaryDuration),
+        "la previsión Copilot se calcula desde el inicio del ciclo mensual"
+    )
+    checkEqual(forecast.confidence, .low, "la previsión Copilot reciente tiene confianza baja")
+    check(forecast.willExceed, "la previsión Copilot detecta el exceso proyectado")
+} else {
+    check(false, "se muestra previsión Copilot con reinicio en 30 días y 3 horas")
+}
+
+if let newYorkTimeZone = TimeZone(identifier: "America/New_York") {
+    var newYorkCalendar = Calendar(identifier: .gregorian)
+    newYorkCalendar.timeZone = newYorkTimeZone
+
+    let springReset = copilotTestDate(in: newYorkCalendar, year: 2025, month: 4, day: 1)
+    let springDuration = CopilotClient.monthlyWindowDuration(
+        endingAt: springReset,
+        timeZone: newYorkTimeZone
+    ) ?? 0
+    checkClose(
+        springDuration,
+        31 * 86_400 - 3_600,
+        "el ciclo mensual contempla el adelanto de horario de primavera"
+    )
+    let springNow = copilotTestDate(in: newYorkCalendar, year: 2025, month: 3, day: 1, hour: 12)
+    let springWindow = QuotaWindow(
+        id: "credits",
+        label: "AI credits",
+        usedPercent: 10,
+        resetsAt: springReset,
+        windowDuration: springDuration
+    )
+    check(
+        ForecastCalculator.forecast(window: springWindow, now: springNow) != nil,
+        "la previsión no se pierde cuando el ciclo cruza el adelanto de horario"
+    )
+
+    let fallReset = copilotTestDate(in: newYorkCalendar, year: 2025, month: 12, day: 1)
+    checkClose(
+        CopilotClient.monthlyWindowDuration(endingAt: fallReset, timeZone: newYorkTimeZone) ?? 0,
+        30 * 86_400 + 3_600,
+        "el ciclo mensual contempla el retraso de horario de otoño"
+    )
+} else {
+    check(false, "la zona horaria America/New_York está disponible para probar cambios de horario")
+}
 
 // El importe de los credits conserva los centimos, a diferencia de `money`
 // que redondea a partir de 10 USD.
